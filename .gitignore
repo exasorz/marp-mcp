@@ -1,3 +1,6 @@
+# Generated slide output
+output/
+
 # Logs
 logs
 *.log
@@ -80,7 +83,10 @@ out
 
 # Nuxt.js build / generate output
 .nuxt
-dist
+# Track the executable build files needed for direct GitHub execution.
+/dist/*
+!/dist/index.js
+!/dist/validate.js
 .output
 
 # NitroJS
