@@ -8,8 +8,36 @@ import postcss from 'postcss';
 import valueParser from 'postcss-value-parser';
 import { isMap, parseDocument } from 'yaml';
 const markdownParser = new MarkdownIt({ html: true });
-function reject(reason) {
-    throw new Error(`Unsafe standalone content: ${reason}`);
+export class ContentValidationError extends Error {
+    reason;
+    details;
+    code = 'UNSAFE_STANDALONE_CONTENT';
+    constructor(reason, details) {
+        super(`Unsafe standalone content: ${reason}${details ? `\nDetails: ${details}` : ''}`);
+        this.reason = reason;
+        this.details = details;
+        this.name = 'ContentValidationError';
+    }
+}
+function reject(reason, details) {
+    throw new ContentValidationError(reason, details);
+}
+function addErrorDetails(error, details) {
+    if (error instanceof ContentValidationError) {
+        throw new ContentValidationError(error.reason, [error.details, details].filter(Boolean).join(' | '));
+    }
+    throw error;
+}
+export function getValidationHint(reason) {
+    if (/resource|image/i.test(reason))
+        return 'Use a supported data URI or remove the external resource; ordinary hyperlinks are allowed.';
+    if (/script|event|active|HTML element|attribute/i.test(reason))
+        return 'Remove scripts, event-handler attributes, or unsupported active HTML elements.';
+    if (/CSS|style|directive|ambiguous/i.test(reason))
+        return 'Simplify the CSS/directive to static declarations without nested rules, at-rules, or external URLs.';
+    if (/front matter|YAML/i.test(reason))
+        return 'Check that the front matter is valid YAML and contains supported Marp directives.';
+    return 'Review the reported content and remove or correct the construct that triggered validation.';
 }
 // Only inert raster formats are accepted; SVG and HTML data can contain active content.
 function safeResource(value) {
@@ -72,14 +100,15 @@ function checkCssValue(value, marp = false, property = '') {
 }
 function validateCss(css, inline = false, marp = false) {
     try {
-        if (inline && /[{}]/.test(css))
-            reject('ambiguous inline CSS');
         const root = postcss.parse(inline ? `x{${css}}` : css);
+        if (inline && (root.nodes.length !== 1 || root.first?.type !== 'rule' || root.first.selector !== 'x' || root.first.nodes?.some(node => node.type === 'rule' || node.type === 'atrule'))) {
+            reject('ambiguous inline CSS', `Inline style contains unsupported nested rules or at-rules: "${css.slice(0, 200)}".`);
+        }
         root.walk(node => {
             if (node.type === 'atrule') {
                 const name = node.name.toLowerCase();
                 if (!marp || inline || !['charset', 'media', 'supports', 'page', 'keyframes', '-webkit-keyframes'].includes(name) || (name !== 'charset' && !node.nodes) || (name === 'charset' && node.nodes) || /\\|\/\*/.test(node.params))
-                    reject('unsupported CSS at-rule');
+                    reject('unsupported CSS at-rule', `Rejected @${name} ${node.params.slice(0, 160)}.`);
                 if (name === 'charset' && node.params !== '"UTF-8"')
                     reject('unsupported CSS encoding');
                 if (name !== 'charset')
@@ -89,15 +118,20 @@ function validateCss(css, inline = false, marp = false) {
                 reject('ambiguous CSS selector');
         });
         root.walkDecls(decl => {
-            if (/\\|\/\*/.test(decl.prop) || /^(?:behavior|-moz-binding)$/i.test(decl.prop))
-                reject('unsupported CSS property');
-            checkCssValue(decl.value, marp, decl.prop);
+            try {
+                if (/\\|\/\*/.test(decl.prop) || /^(?:behavior|-moz-binding)$/i.test(decl.prop))
+                    reject('unsupported CSS property');
+                checkCssValue(decl.value, marp, decl.prop);
+            }
+            catch (error) {
+                addErrorDetails(error, `CSS property "${decl.prop}" has rejected value "${decl.value.slice(0, 160)}".`);
+            }
         });
     }
     catch (error) {
-        if (error instanceof Error && error.message.startsWith('Unsafe standalone content:'))
+        if (error instanceof ContentValidationError)
             throw error;
-        reject('invalid CSS');
+        reject('invalid CSS', error instanceof Error ? error.message : String(error));
     }
 }
 const forbiddenTags = new Set(['script', 'iframe', 'frame', 'frameset', 'object', 'embed', 'applet', 'base', 'link', 'meta', 'form', 'input', 'button', 'textarea', 'select', 'option', 'portal', 'video', 'audio', 'source', 'track', 'picture', 'svg', 'math', 'template', 'noscript']);
@@ -219,23 +253,38 @@ function checkDirectiveValue(key, value) {
     if (typeof value === 'string' && name !== 'style') {
         // Marpit also inserts directive values into CSS custom properties.
         if (/[;{}]/.test(value))
-            reject('ambiguous directive value');
-        validateCss(`--directive:${value}`, true);
+            reject('ambiguous directive value', `Front matter directive "${key}" contains CSS delimiters: "${value.slice(0, 160)}".`);
+        try {
+            validateCss(`--directive:${value}`, true);
+        }
+        catch (error) {
+            addErrorDetails(error, `Front matter directive "${key}" has rejected value "${value.slice(0, 160)}".`);
+        }
     }
     else if (value !== null && value !== undefined && typeof value === 'object' && name !== 'headingdivider') {
         reject('complex directive value');
     }
     if (name === 'style') {
         if (typeof value !== 'string')
-            reject('invalid style directive');
-        validateCss(value);
+            reject('invalid style directive', `Front matter directive "${key}" must be a CSS string.`);
+        try {
+            validateCss(value);
+        }
+        catch (error) {
+            addErrorDetails(error, `Front matter directive "${key}" contains rejected CSS: "${value.slice(0, 200)}".`);
+        }
     }
     else if (['backgroundimage', 'backgroundcolor', 'backgroundposition', 'backgroundrepeat', 'backgroundsize', 'color'].includes(name)) {
         if (typeof value !== 'string')
-            reject('invalid CSS directive');
+            reject('invalid CSS directive', `Front matter directive "${key}" must be a string.`);
         if (/[;{}]/.test(value))
-            reject('invalid CSS directive');
-        checkCssValue(value);
+            reject('invalid CSS directive', `Front matter directive "${key}" contains CSS delimiters: "${value.slice(0, 160)}".`);
+        try {
+            checkCssValue(value);
+        }
+        catch (error) {
+            addErrorDetails(error, `Front matter directive "${key}" has rejected value "${value.slice(0, 160)}".`);
+        }
     }
     else if (name === 'header' || name === 'footer') {
         if (typeof value !== 'string')

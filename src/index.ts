@@ -8,7 +8,7 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { isMap, parseDocument } from 'yaml';
 import { z } from 'zod';
-import { validateMarpHtml, validateMarkdown } from './validate.js';
+import { ContentValidationError, getValidationHint, validateMarpHtml, validateMarkdown } from './validate.js';
 
 const themeSchema = z.enum(['default', 'gaia', 'uncover']);
 const defaultTheme = themeSchema.parse(process.env.MARP_DEFAULT_THEME || 'default');
@@ -49,7 +49,14 @@ function serialize<T>(operation: () => Promise<T>): Promise<T> {
 }
 
 async function createSlide(markdown: string, filename: string | undefined, theme: z.infer<typeof themeSchema>) {
-  validateMarkdown(markdown);
+  try {
+    validateMarkdown(markdown);
+  } catch (error) {
+    if (error instanceof ContentValidationError) {
+      throw new ContentValidationError(error.reason, [error.details, getValidationHint(error.reason)].filter(Boolean).join('\nSuggested fix: '));
+    }
+    throw error;
+  }
   const prepared = prepareMarkdown(markdown);
   await mkdir(outputDirectory, { recursive: true });
   const directory = await realpath(outputDirectory);
@@ -62,7 +69,7 @@ async function createSlide(markdown: string, filename: string | undefined, theme
     const outputPath = path.join(temp, 'slide.html');
     await writeFile(inputPath, prepared, 'utf8');
     const status = await marpCli(['--no-config-file', '--html', '--template', 'bare', '--theme', theme, '--output', outputPath, inputPath]);
-    if (status !== 0) throw new Error(`Marp conversion failed (exit code ${status}).`);
+    if (status !== 0) throw new Error(`Marp conversion failed (exit code ${status}). Check Markdown and theme settings; see server stderr for Marp diagnostics.`);
     let html = await readFile(outputPath, 'utf8');
     if (!html.trim()) throw new Error('Marp produced an empty HTML file.');
     if (theme === 'gaia') {
@@ -91,8 +98,17 @@ server.registerTool('create_marp_slide', {
     const result = await serialize(() => createSlide(markdown, filename, theme ?? defaultTheme));
     return { content: [{ type: 'text', text: `${JSON.stringify(result, null, 2)}\nユーザーへの最終応答に、この保存先パスまたはURLを必ず記載してください。` }] };
   } catch (error) {
+    const errorMessage = error instanceof Error ? error.message : String(error);
+    const validationError = error instanceof ContentValidationError;
+    const details = validationError
+      ? { code: error.code, reason: error.reason, details: error.details ?? null }
+      : { code: 'SLIDE_GENERATION_FAILED', reason: errorMessage };
     console.error('Slide conversion failed:', error);
-    return { isError: true, content: [{ type: 'text', text: `スライドの生成に失敗しました: ${error instanceof Error ? error.message : String(error)}` }] };
+    return {
+      isError: true,
+      content: [{ type: 'text', text: `スライドの生成に失敗しました。原因: ${errorMessage}` }],
+      structuredContent: details,
+    };
   }
 });
 

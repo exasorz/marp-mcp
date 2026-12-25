@@ -38,7 +38,15 @@ test('MCP stdio converts slides and enforces output and resource rules', async (
   for (const markdown of ['![image](https://example.test/a.png)', '<script>alert(1)</script>', '<img src="https://example.test/a.png">', '<style>@import "https://example.test/a.css";</style>']) {
     const result = await call({ markdown });
     assert.equal(result.isError, true, markdown);
+    assert.match(result.content[0].text, /原因:/);
+    assert.equal(result.structuredContent.code, 'UNSAFE_STANDALONE_CONTENT');
+    assert.ok(result.structuredContent.reason);
+    assert.ok(result.structuredContent.details);
   }
+  const unsafeCss = await call({ markdown: '<div style="color:red} x{background:url(https://example.test/x)">x</div>' });
+  assert.equal(unsafeCss.isError, true);
+  assert.match(unsafeCss.structuredContent.details, /https:\/\/example\.test\/x/);
+  assert.match(unsafeCss.structuredContent.details, /Suggested fix:/);
   const results = await Promise.all([call({ markdown: '# One' }), call({ markdown: '# Two' })]);
   assert.ok(results.every((r) => !r.isError));
   const files = await readdir(dir);
