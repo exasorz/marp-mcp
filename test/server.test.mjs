@@ -3,10 +3,52 @@ import assert from 'node:assert/strict';
 import { mkdtemp, readFile, readdir, rm, writeFile, mkdir, symlink } from 'node:fs/promises';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
+import { spawnSync } from 'node:child_process';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport, getDefaultEnvironment } from '@modelcontextprotocol/sdk/client/stdio.js';
 
 const serverPath = path.resolve('dist/index.js');
+
+test('custom themes can be registered from an environment-selected directory', async (t) => {
+  const root = await mkdtemp(path.join(path.resolve('.'), 'marp-theme-test-'));
+  const output = path.join(root, 'output');
+  const themes = path.join(root, 'themes');
+  await mkdir(themes);
+  await writeFile(path.join(themes, 'corporate.css'), '/* @theme corporate */\nsection { background: #f5f7fa; color: #123456; }\nh1 { color: #0067b8; }');
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const client = new Client({ name: 'test', version: '1.0' });
+  const transport = new StdioClientTransport({ command: process.execPath, args: [serverPath], env: { ...getDefaultEnvironment(), MARP_OUTPUT_DIR: output, MARP_THEME_DIR: themes, MARP_DEFAULT_THEME: 'corporate' }, stderr: 'pipe' });
+  t.after(() => client.close());
+  await client.connect(transport);
+  const result = await client.callTool({ name: 'create_marp_slide', arguments: { filename: 'custom', markdown: '# Corporate' } });
+  assert.notEqual(result.isError, true, result.content[0].text);
+  const data = JSON.parse(result.content[0].text.slice(0, result.content[0].text.indexOf('\nユーザー')));
+  const html = await readFile(path.join(output, path.basename(data.workDir), 'custom.html'), 'utf8');
+  assert.match(html, /Corporate/);
+  assert.match(html, /#123456/i);
+  assert.match(html, /corporate/i);
+  const revised = await client.callTool({ name: 'revise_marp_slide', arguments: { workDir: data.workDir, filename: 'custom', markdown: '# Revised' } });
+  assert.notEqual(revised.isError, true, revised.content[0].text);
+  assert.match(await readFile(path.join(output, path.basename(data.workDir), 'custom.html'), 'utf8'), /#123456/i);
+  const builtin = await client.callTool({ name: 'create_marp_slide', arguments: { filename: 'builtin', markdown: '# Builtin', theme: 'gaia' } });
+  assert.notEqual(builtin.isError, true, builtin.content[0].text);
+});
+
+test('invalid custom theme configuration fails at startup', async (t) => {
+  const root = await mkdtemp(path.join(path.resolve('.'), 'marp-theme-invalid-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const themeFile = path.join(root, 'theme.css');
+  for (const [css, error] of [
+    ['/* @theme gaia */\nsection { color: red; }', /already registered/],
+    ['/* @theme unsafe */\nsection { background: url(https://example.test/a); }', /external CSS resource/],
+    ['section { color: red; }', /@theme/],
+  ]) {
+    await writeFile(themeFile, css);
+    const result = spawnSync(process.execPath, [serverPath], { env: { ...getDefaultEnvironment(), MARP_THEME_DIR: root }, encoding: 'utf8', timeout: 10000 });
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, error);
+  }
+});
 
 test('MCP stdio converts slides and enforces output and resource rules', async (t) => {
   const dir = await mkdtemp(path.join(path.resolve('.'), 'marp-mcp-test-'));

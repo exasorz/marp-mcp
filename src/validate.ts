@@ -128,6 +128,21 @@ function validateCss(css: string, inline = false, marp = false, allowDataImages 
   }
 }
 
+export function validateThemeCss(css: string): string {
+  validateCss(css, false, true);
+  const names: string[] = [];
+  postcss.parse(css).walkComments(comment => {
+    comment.text.replace(/^[*!\s]*@theme\s+(.+)$/gim, (_match, name: string) => {
+      names.push(name.trim());
+      return _match;
+    });
+  });
+  if (names.length !== 1 || !/^[a-zA-Z][a-zA-Z0-9_-]*$/.test(names[0])) {
+    throw new Error('Theme CSS must contain exactly one @theme name using letters, digits, underscores or hyphens.');
+  }
+  return names[0];
+}
+
 const forbiddenTags = new Set(['script', 'iframe', 'frame', 'frameset', 'object', 'embed', 'applet', 'base', 'link', 'meta', 'form', 'input', 'button', 'textarea', 'select', 'option', 'portal', 'video', 'audio', 'source', 'track', 'picture', 'svg', 'math', 'template', 'noscript']);
 const allowedTags = new Set(['html', 'head', 'body', 'title', 'style', 'main', 'article', 'section', 'nav', 'aside', 'header', 'footer', 'address', 'div', 'span', 'p', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'hgroup', 'ul', 'ol', 'li', 'dl', 'dt', 'dd', 'blockquote', 'pre', 'code', 'em', 'strong', 'b', 'i', 's', 'del', 'ins', 'mark', 'small', 'sub', 'sup', 'br', 'hr', 'a', 'img', 'figure', 'figcaption', 'table', 'thead', 'tbody', 'tfoot', 'tr', 'th', 'td', 'caption', 'colgroup', 'col', 'details', 'summary', 'kbd', 'samp', 'var', 'abbr', 'time', 'q', 'dfn', 'bdi', 'bdo', 'ruby', 'rt', 'rp', 'wbr', 's']);
 const resourceAttributes = new Set(['src', 'srcset', 'imagesrcset', 'poster', 'background', 'data', 'codebase', 'archive', 'manifest', 'action', 'formaction', 'ping', 'cite', 'longdesc', 'usemap', 'profile', 'icon', 'lowsrc', 'dynsrc', 'attributionsrc']);
@@ -212,12 +227,12 @@ export function validateRenderedHtml(html: string, options: RenderedHtmlOptions 
  * --no-config-file, --html and a trusted, offline theme. Its known auto-scaling
  * script and one embedded icon are pinned by SHA-256. All CSS is inspected;
  * no stylesheets are trusted wholesale. Built-in default, Gaia, and uncover themes
- * are supported with their pinned embedded icons; external-resource themes are rejected.
+ * are supported with their pinned embedded icons; custom offline themes are also checked.
  * Bespoke's viewer can dynamically load frames and is deliberately unsupported.
  * Script or embedded-icon changes fail closed; pin and review renderer versions.
  *
  * First validate the original Markdown with validateMarkdown. Then render it
- * without plugins, with default/Gaia/uncover core themes only, read the output, call this function, and
+ * without plugins, using built-in themes or validated offline custom themes, read the output, call this function, and
  * publish those same bytes only if it returns. Revalidate after any changes.
  * This is defense in depth, not a sanitizer or a browser/network sandbox.
  */

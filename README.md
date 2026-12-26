@@ -30,7 +30,22 @@ On Windows, an example `MARP_OUTPUT_DIR` is `C:\\slides` in JSON. `MARP_BASE_URI
 | --- | --- |
 | `MARP_OUTPUT_DIR` | Directory for generated HTML. Defaults to `./output`, resolved relative to the process working directory. The directory is created if it does not exist. |
 | `MARP_BASE_URI` | Optional public HTTP(S) URL, absolute local directory, or UNC directory. The GUID and filename are appended. When unset, public paths are root-relative (for example, `/GUID/slide.html`) rather than filesystem paths. URL query strings, fragments, and credentials are not allowed. |
-| `MARP_DEFAULT_THEME` | Default theme: `default`, `gaia`, or `uncover`. Defaults to `default`. |
+| `MARP_DEFAULT_THEME` | Default theme: a built-in theme or a custom theme registered with `MARP_THEME_DIR`. Defaults to `default`. |
+| `MARP_THEME_DIR` | Optional directory of custom Marp theme `.css` files. Relative paths are resolved against the process working directory. |
+
+## Custom themes
+
+`default`, `gaia`, and `uncover` are built into Marp Core. To add themes, place CSS files directly in a directory and set `MARP_THEME_DIR` in the MCP server environment. For example, set it to `C:\\marp-themes` in JSON and put this CSS in that directory:
+
+```css
+/* @theme corporate */
+section { background: #f5f7fa; color: #123456; }
+h1 { color: #0067b8; }
+```
+
+Specify `corporate` as the tool's `theme`, or set `MARP_DEFAULT_THEME` to `corporate`. The server loads files at startup; restart it after changes. Each `.css` file must be a regular file of at most 1 MiB, with exactly one unique `@theme` name (letters, digits, underscores and hyphens, starting with a letter). Built-in names cannot be reused. Invalid directories, duplicate names, invalid CSS, and unregistered defaults prevent startup. Removed themes must be registered again to revise slides that use them, or an explicit replacement theme must be selected.
+
+Theme CSS and final HTML are checked under the existing offline policy: external resources, imports, scripts, and unsupported CSS constructs are rejected. Use trusted, locally managed theme files; this validation is not a sandbox.
 
 ## Tools
 
@@ -38,7 +53,7 @@ On Windows, an example `MARP_OUTPUT_DIR` is `C:\\slides` in JSON. `MARP_BASE_URI
 
 - `filename` (required): Output filename, with or without `.html`. Path separators and unsafe characters are sanitized.
 - `markdown` (required): Full Marp Markdown. The saved Markdown is the original input; the conversion inserts or updates `marp: true` as necessary.
-- `theme` (optional): `default`, `gaia`, or `uncover`. On creation, it defaults to `MARP_DEFAULT_THEME`; on revision, it overrides the saved theme, then falls back to `MARP_DEFAULT_THEME` for older slides without metadata. The default is `default`.
+- `theme` (optional): `default`, `gaia`, `uncover`, or a custom theme registered with `MARP_THEME_DIR`. On creation, it defaults to `MARP_DEFAULT_THEME`; on revision, it overrides the saved theme, then falls back to `MARP_DEFAULT_THEME` for older slides without metadata. The default is `default`.
 - `workDir` (required only for revision): Root-relative path `/GUID` returned by the creation tool. Bare GUIDs are also accepted for compatibility.
 
 Creation writes the HTML, Markdown, and internal metadata to a new GUID folder. Both tools return `workDir`, `htmlPath`, and `markdownPath`; the latter two are public paths resolved using `MARP_BASE_URI`. Without `MARP_BASE_URI`, they are root-relative paths such as `/GUID/slide.html` and do not expose the server's filesystem location. To revise, the agent reads `markdownPath`, edits the Markdown, and sends the full revised text with the same `workDir`. A changed filename renames the pair and removes the old files after success. Unexpected name collisions are rejected. Existing folders without metadata can be revised if they contain exactly one matching HTML/Markdown pair. Conversion and validation occur before replacement; on failure, the server attempts to restore the previous files. Multiple files cannot be replaced atomically, and a crash or failed rollback may require manual recovery from the backup path reported in the error.
@@ -106,7 +121,22 @@ Windows の場合、JSON 内の `MARP_OUTPUT_DIR` は `C:\\slides` のように�
 | --- | --- |
 | `MARP_OUTPUT_DIR` | HTML の保存先。未設定時はプロセスの作業ディレクトリを基準とする `./output` です。存在しない場合は作成します。 |
 | `MARP_BASE_URI` | 任意の公開先 HTTP(S) URL、絶対ローカルディレクトリ、または UNC ディレクトリ。GUID とファイル名を連結します。未設定時はファイルシステムパスではなく、`/GUID/slide.html` のようなルート起点の公開パスを返します。URL のクエリ、フラグメント、認証情報は指定できません。 |
-| `MARP_DEFAULT_THEME` | デフォルトテーマ。`default`、`gaia`、`uncover` のいずれか。未設定時は `default` です。 |
+| `MARP_DEFAULT_THEME` | デフォルトテーマ。組み込みテーマまたは `MARP_THEME_DIR` で登録した名前を指定します。未設定時は `default` です。 |
+| `MARP_THEME_DIR` | カスタムテーマの `.css` ファイルを置くフォルダ。省略可能。相対パスはプロセスの作業ディレクトリを基準に解決します。 |
+
+## カスタムテーマ
+
+`default`、`gaia`、`uncover` は Marp Core の組み込みテーマです。独自テーマはフォルダ直下に CSS ファイルを置き、MCP サーバーの環境変数 `MARP_THEME_DIR` でそのフォルダを指定します。例えば、JSON で `C:\\marp-themes` を指定し、以下の CSS を配置します。
+
+```css
+/* @theme corporate */
+section { background: #f5f7fa; color: #123456; }
+h1 { color: #0067b8; }
+```
+
+ツールの `theme` または `MARP_DEFAULT_THEME` に `corporate` を指定できます。起動時に読み込むため、追加・変更後はサーバーを再起動してください。各 `.css` は 1 MiB 以下の通常ファイルで、重複しない `@theme` 名を1つ記載します。名前は英字で始まり、英数字、`_`、`-` を使用できます。組み込み名との重複、不正な CSS やフォルダ、未登録のデフォルトテーマは起動エラーになります。登録を削除したテーマのスライドを修正するには、再登録するか別のテーマを明示します。
+
+テーマ CSS と生成後の HTML は既存のオフライン検証に従い、外部リソース、インポート、スクリプト、未対応の CSS 構文は拒否します。検証はサンドボックスではないため、信頼できるローカルのテーマを使用してください。
 
 ## ツール
 
@@ -114,7 +144,7 @@ Windows の場合、JSON 内の `MARP_OUTPUT_DIR` は `C:\\slides` のように�
 
 - `filename`（必須）: `.html` の有無を問わない出力ファイル名です。パス区切り文字などは無害化されます。
 - `markdown`（必須）: Marp 形式の Markdown 全文です。保存する Markdown は入力をそのまま保持し、変換時には必要に応じて `marp: true` を設定します。
-- `theme`（任意）: `default`、`gaia`、`uncover`。生成時は `MARP_DEFAULT_THEME`、修正時は保存されたテーマがデフォルトになります。メタデータがない旧形式では環境変数を使い、未設定の場合は `default` です。
+- `theme`（任意）: `default`、`gaia`、`uncover`、または `MARP_THEME_DIR` で登録した名前。生成時は `MARP_DEFAULT_THEME`、修正時は保存されたテーマがデフォルトになります。メタデータがない旧形式では環境変数を使い、未設定の場合は `default` です。
 - `workDir`（修正時のみ必須）: 作成ツールが返した `/GUID` 形式のパスです。互換性のため GUID のみも指定できます。
 
 作成時は GUID フォルダに HTML、Markdown、内部メタデータを保存します。両ツールは `workDir`、`htmlPath`、`markdownPath` を返し、後者2つは `MARP_BASE_URI` に基づく公開パスです。`MARP_BASE_URI` が未設定の場合は `/GUID/slide.html` のようなルート起点の絶対パスを返し、サーバー内部のファイルシステムパスは公開しません。修正するには、エージェントが `markdownPath` を読み取って編集し、同じ `workDir` と修正版 Markdown 全文を渡します。ファイル名を変更した場合は、更新成功後に旧ファイルを削除します。予期しない同名ファイルとの衝突は拒否します。メタデータがない既存フォルダも、同名の HTML・Markdown が1組だけ存在すれば修正できます。変換と検証を済ませてから差し替え、失敗時は旧ファイルの復元を試みます。複数ファイルを同時に原子的に置換することはできず、強制終了や復元失敗時はエラーに表示されるバックアップの手動復旧が必要な場合があります。

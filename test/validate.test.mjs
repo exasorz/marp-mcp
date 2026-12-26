@@ -1,8 +1,18 @@
-﻿import { describe, it } from 'node:test';
+import { describe, it } from 'node:test';
 import { strict as assert } from 'node:assert';
-import { validateMarkdown, validateRenderedHtml } from '../dist/validate.js';
+import { validateMarkdown, validateRenderedHtml, validateThemeCss } from '../dist/validate.js';
 
 const data = 'data:image/png;base64,iVBORw0KGgo=';
+
+describe('custom theme validation', () => {
+  it('accepts named offline CSS themes', () => assert.equal(validateThemeCss('/* @theme corporate */\nsection { color: red; }'), 'corporate'));
+  for (const css of [
+    'section { color: red; }',
+    '/* @theme one */\n/* @theme two */\nsection { color: red; }',
+    '/* @theme bad */\nsection { background: url(https://example.test/a.png); }',
+    '/* @theme bad */\n@import "https://example.test/theme.css";',
+  ]) it(`rejects unsafe or unnamed theme CSS: ${css.slice(0, 35)}`, () => assert.throws(() => validateThemeCss(css)));
+});
 describe('Markdown validation', () => {
   for (const input of [
     '---\ntitle: Hello\nmarp: true\n---\n# Hello!\n\n<b>World</b>',

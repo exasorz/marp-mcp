@@ -12,9 +12,34 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { isMap, parseDocument } from 'yaml';
 import { z } from 'zod';
-import { ContentValidationError, getValidationHint, validateMarpHtml, validateMarkdown } from './validate.js';
+import { ContentValidationError, getValidationHint, validateMarpHtml, validateMarkdown, validateThemeCss } from './validate.js';
 
-const themeSchema = z.enum(['default', 'gaia', 'uncover']);
+const builtinThemes = ['default', 'gaia', 'uncover'] as const;
+const themeNames = new Set<string>(builtinThemes);
+const customThemes = new Map<string, string>();
+const themeDirectory = process.env.MARP_THEME_DIR ? path.resolve(process.env.MARP_THEME_DIR) : undefined;
+
+async function loadCustomThemes(): Promise<void> {
+  if (!themeDirectory) return;
+  const directoryInfo = await lstat(themeDirectory);
+  if (!directoryInfo.isDirectory() || directoryInfo.isSymbolicLink()) throw new Error('MARP_THEME_DIR must identify a real directory.');
+  for (const entry of await readdir(themeDirectory, { withFileTypes: true })) {
+    if (!entry.name.toLowerCase().endsWith('.css')) continue;
+    const filename = path.join(themeDirectory, entry.name);
+    const info = await lstat(filename);
+    if (!info.isFile() || info.isSymbolicLink()) throw new Error(`Theme CSS must be a regular file: ${entry.name}`);
+    if (info.size > 1024 * 1024) throw new Error(`Theme CSS exceeds the 1 MiB limit: ${entry.name}`);
+    const css = await readFile(filename, 'utf8');
+    if (Buffer.byteLength(css, 'utf8') > 1024 * 1024) throw new Error(`Theme CSS exceeds the 1 MiB limit: ${entry.name}`);
+    const name = validateThemeCss(css);
+    if (themeNames.has(name)) throw new Error(`Theme name is already registered: ${name}`);
+    themeNames.add(name);
+    customThemes.set(name, css);
+  }
+}
+
+await loadCustomThemes();
+const themeSchema = z.enum([...themeNames] as [string, ...string[]]);
 const defaultTheme = themeSchema.parse(process.env.MARP_DEFAULT_THEME || 'default');
 const outputDirectory = path.resolve(process.env.MARP_OUTPUT_DIR || './output');
 const baseUri = process.env.MARP_BASE_URI || undefined;
@@ -433,7 +458,14 @@ async function renderMarkdown(markdown: string, theme: Theme, directory: string,
   const inputPath = path.join(renderDirectory, 'input.md');
   const outputPath = path.join(renderDirectory, 'output.html');
   await writeFile(inputPath, prepared, { encoding: 'utf8', flag: 'wx' });
-  const status = await marpCli(['--no-config-file', '--html', '--template', 'bare', '--theme', theme, '--output', outputPath, inputPath]);
+  const themeArgs: string[] = [];
+  let themeIndex = 0;
+  for (const css of customThemes.values()) {
+    const themePath = path.join(renderDirectory, `theme-${themeIndex++}.css`);
+    await writeFile(themePath, css, { encoding: 'utf8', flag: 'wx' });
+    themeArgs.push('--theme-set', themePath);
+  }
+  const status = await marpCli(['--no-config-file', ...themeArgs, '--html', '--template', 'bare', '--theme', theme, '--output', outputPath, inputPath]);
   if (status !== 0) throw new Error(`Marp conversion failed (exit code ${status}). Check Markdown and theme settings; see server stderr for Marp diagnostics.`);
   let html = await readFile(outputPath, 'utf8');
   if (!html.trim()) throw new Error('Marp produced an empty HTML file.');
@@ -582,7 +614,7 @@ async function locateExisting(workDir: string): Promise<{ folder: string; filena
     try { metadata = JSON.parse(await readFile(metadataPath, 'utf8')); } catch { throw new Error('Slide metadata is invalid JSON.'); }
     if (!metadata || typeof metadata !== 'object') throw new Error('Slide metadata is invalid.');
     const candidate = metadata as Partial<SlideMetadata>;
-    if (candidate.version !== metadataVersion || typeof candidate.filename !== 'string' || !isSafeHtmlFilename(candidate.filename) || outputFilename(candidate.filename) !== candidate.filename || !themeSchema.safeParse(candidate.theme).success) throw new Error('Slide metadata has an unsupported version or invalid filename/theme.');
+    if (candidate.version !== metadataVersion || typeof candidate.filename !== 'string' || !isSafeHtmlFilename(candidate.filename) || outputFilename(candidate.filename) !== candidate.filename || typeof candidate.theme !== 'string' || !/^[a-zA-Z][a-zA-Z0-9_-]*$/.test(candidate.theme)) throw new Error('Slide metadata has an unsupported version or invalid filename/theme.');
     const md = markdownFilename(candidate.filename);
     if (!await regularFile(folder, md)) throw new Error('The Markdown recorded in slide metadata is missing or unsafe.');
     const hasHtml = await existingTarget(folder, candidate.filename);
@@ -621,6 +653,7 @@ async function reviseSlide(workDir: string, suppliedMarkdown: string | undefined
     } finally { await handle.close(); }
   }
   const theme = requestedTheme ?? existing.theme ?? defaultTheme;
+  if (!themeNames.has(theme)) throw new Error(`Saved theme "${theme}" is not registered; specify an available replacement theme.`);
   const oldMarkdown = markdownFilename(existing.filename);
   const newMarkdown = markdownFilename(name);
   const temp = path.join(existing.folder, `.revise-${randomBytes(12).toString('hex')}.tmp`);
