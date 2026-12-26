@@ -73,8 +73,10 @@ test('disabled external images reject untrusted URLs without checking proxy conf
   const markdown = '# A\n\n![diagram](https://test.com/image.svg)';
   const rejected = await client.callTool({ name: 'create_marp_slide', arguments: { filename: 'invalid', markdown } });
   assert.equal(rejected.isError, true);
+  assert.equal(await readFile(rejected.structuredContent.markdownPath, 'utf8'), markdown);
   const revised = await client.callTool({ name: 'revise_marp_slide', arguments: { filename: 'slide', workDir: created.structuredContent.workDir, markdown } });
   assert.equal(revised.isError, true);
+  assert.equal(await readFile(revised.structuredContent.markdownPath, 'utf8'), markdown);
   assert.equal(await readFile(markdownPath, 'utf8'), '# A');
   assert.equal(await readFile(htmlPath, 'utf8'), oldHtml);
   const codeMarkdown = '`![not an image](https://test.com/code.png)`\n\n[link](https://test.com/link)';

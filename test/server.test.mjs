@@ -56,6 +56,13 @@ test('MCP stdio converts slides and enforces output and resource rules', async (
     assert.ok(result.structuredContent.reason);
     assert.ok(result.structuredContent.details);
   }
+  const rawHtmlImage = await call({ filename: 'unsafe', markdown: '<img src="https://example.test/photo.png">' });
+  assert.equal(rawHtmlImage.isError, true);
+  assert.match(rawHtmlImage.structuredContent.details, /<img src="https:\/\/\.\.\.">/);
+  assert.match(rawHtmlImage.structuredContent.details, /Markdown image syntax/);
+  const toolDescriptions = (await client.listTools()).tools;
+  assert.match(toolDescriptions.find(tool => tool.name === 'create_marp_slide').description, /<img src=/);
+  assert.match(toolDescriptions.find(tool => tool.name === 'revise_marp_slide').description, /<img src=/);
   const unsafeCss = await call({ filename: 'unsafe', markdown: '<div style="color:red} x{background:url(https://example.test/x)">x</div>' });
   assert.equal(unsafeCss.isError, true);
   assert.match(unsafeCss.structuredContent.details, /https:\/\/example\.test\/x/);
@@ -115,12 +122,38 @@ test('revision preserves identity, theme, and contents on failure; supports rena
   const renderFailure = await call('revise_marp_slide', { workDir: created.workDir, filename: 'new name', markdown: '---\ndescription: text\n---\n# unsupported metadata' });
   assert.equal(renderFailure.isError, true);
   assert.equal(await readFile(path.join(workdir, 'new name.md'), 'utf8'), '# Again');
-  assert.deepEqual(await readdir(workdir), before);
+  assert.equal(renderFailure.structuredContent.workDir, created.workDir);
+  assert.ok(renderFailure.structuredContent.markdownPath);
+  const savedAttempt = path.basename(new URL(renderFailure.structuredContent.markdownPath).pathname);
+  assert.equal(await readFile(path.join(workdir, decodeURIComponent(savedAttempt)), 'utf8'), '---\ndescription: text\n---\n# unsupported metadata');
+  assert.ok((await readdir(workdir)).length > before.length);
   const parallel = await Promise.all(['# First parallel', '# Second parallel'].map(markdown => call('revise_marp_slide', { workDir: created.workDir, filename: 'new name', markdown })));
   assert.ok(parallel.every(item => !item.isError));
   const finalMarkdown = await readFile(path.join(workdir, 'new name.md'), 'utf8');
   assert.ok(['# First parallel', '# Second parallel'].includes(finalMarkdown));
   assert.ok((await readFile(path.join(workdir, 'new name.html'), 'utf8')).includes(finalMarkdown.slice(2)));
+});
+
+test('failed slide generation persists source Markdown and supports recovery', async (t) => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'marp-failure-test-'));
+  const client = new Client({ name: 'test', version: '1.0' });
+  const transport = new StdioClientTransport({ command: process.execPath, args: [serverPath], env: { ...getDefaultEnvironment(), MARP_OUTPUT_DIR: dir }, stderr: 'pipe' });
+  t.after(async () => { await client.close(); await rm(dir, { recursive: true, force: true }); });
+  await client.connect(transport);
+  const markdown = '# Problem\n\n<img src="https://example.test/image.png">';
+  const failed = await client.callTool({ name: 'create_marp_slide', arguments: { filename: 'draft', markdown, theme: 'gaia' } });
+  assert.equal(failed.isError, true);
+  assert.match(failed.content[0].text, /external HTML resource: src/);
+  const details = failed.structuredContent;
+  assert.match(details.workDir, /^[0-9a-f-]{36}$/);
+  assert.equal(details.markdownPath, path.join(dir, details.workDir, 'draft.md'));
+  assert.equal(await readFile(details.markdownPath, 'utf8'), markdown);
+  assert.ok(!(await readdir(path.join(dir, details.workDir))).includes('draft.html'));
+  assert.match(failed.content[0].text, /revise_marp_slide/);
+  const recovered = await client.callTool({ name: 'revise_marp_slide', arguments: { workDir: details.workDir, filename: 'draft', markdown: '# Fixed' } });
+  assert.notEqual(recovered.isError, true, recovered.content[0].text);
+  assert.equal(await readFile(details.markdownPath, 'utf8'), '# Fixed');
+  assert.match(await readFile(path.join(dir, details.workDir, 'draft.html'), 'utf8'), /gaia/i);
 });
 
 test('legacy directories and symbolic link targets are handled safely', async (t) => {

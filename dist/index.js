@@ -3,7 +3,7 @@ import { createHmac, randomBytes, randomUUID } from 'node:crypto';
 import { isIP } from 'node:net';
 import MarkdownIt from 'markdown-it';
 import { constants } from 'node:fs';
-import { copyFile, lstat, mkdir, readFile, readdir, realpath, rename, rm, rmdir, unlink, writeFile } from 'node:fs/promises';
+import { link, lstat, mkdir, open, readFile, readdir, realpath, rename, rm, unlink, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { marpCli } from '@marp-team/marp-cli';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
@@ -667,58 +667,92 @@ function publicPath(workDir, filename) {
 function pathsResult(workDir, filename) {
     return { workDir, htmlPath: publicPath(workDir, filename), markdownPath: publicPath(workDir, markdownFilename(filename)) };
 }
+class RecoveryError extends Error {
+    original;
+    recovery;
+    saveError;
+    constructor(original, recovery, saveError) {
+        super(original instanceof Error ? original.message : String(original));
+        this.original = original;
+        this.recovery = recovery;
+        this.saveError = saveError;
+    }
+}
+async function checkFolder(folder, identity) {
+    const info = await lstat(folder);
+    const actual = await realpath(folder);
+    const samePath = process.platform === 'win32' ? actual.toLowerCase() === folder.toLowerCase() : actual === folder;
+    if (!info.isDirectory() || info.isSymbolicLink() || info.dev !== identity.dev || info.ino !== identity.ino || !samePath) {
+        throw new Error('Work directory changed or is unsafe.');
+    }
+}
 async function createSlide(markdown, filename, theme) {
-    const images = preflightImages(markdown);
     const name = outputFilename(filename);
     await mkdir(outputDirectory, { recursive: true });
     const directory = await realpath(outputDirectory);
-    const workDir = randomUUID();
-    const finalDirectory = path.join(directory, workDir);
-    const temp = path.join(directory, `.${workDir}.${randomBytes(8).toString('hex')}.tmp`);
-    await mkdir(temp, { recursive: false });
-    let created = false;
+    let workDir;
+    let finalDirectory;
+    for (;;) {
+        workDir = randomUUID();
+        finalDirectory = path.join(directory, workDir);
+        try {
+            await mkdir(finalDirectory);
+            break;
+        }
+        catch (error) {
+            if (error.code !== 'EEXIST')
+                throw error;
+        }
+    }
+    const identity = await lstat(finalDirectory);
+    if (!identity.isDirectory() || identity.isSymbolicLink())
+        throw new Error('Created work directory is unsafe.');
+    const temp = path.join(finalDirectory, `.create-${randomBytes(12).toString('hex')}.tmp`);
+    let tempCreated = false;
+    let markdownSaved = false;
+    let metadataSaved = false;
     let warnings = [];
-    const published = [];
     try {
+        await checkFolder(finalDirectory, identity);
+        await mkdir(temp);
+        tempCreated = true;
+        const images = preflightImages(markdown);
         const rendered = await renderMarkdown(markdown, theme, temp, images);
         warnings = rendered.warnings;
-        await writeFile(path.join(temp, name), rendered.html, { encoding: 'utf8', flag: 'wx' });
-        await writeFile(path.join(temp, markdownFilename(name)), markdown, { encoding: 'utf8', flag: 'wx' });
+        await checkFolder(finalDirectory, identity);
+        await writeFile(path.join(finalDirectory, markdownFilename(name)), markdown, { encoding: 'utf8', flag: 'wx' });
+        markdownSaved = true;
         const metadata = { version: metadataVersion, filename: name, theme };
-        await writeFile(path.join(temp, metadataName), JSON.stringify(metadata), { encoding: 'utf8', flag: 'wx' });
-        await mkdir(finalDirectory, { recursive: false });
-        created = true;
-        for (const file of [name, markdownFilename(name), metadataName]) {
-            const destination = path.join(finalDirectory, file);
-            await copyFile(path.join(temp, file), destination, constants.COPYFILE_EXCL);
-            const info = await lstat(destination);
-            published.push({ name: file, identity: { dev: info.dev, ino: info.ino } });
-        }
+        await writeFile(path.join(finalDirectory, metadataName), JSON.stringify(metadata), { encoding: 'utf8', flag: 'wx' });
+        metadataSaved = true;
+        await writeFile(path.join(temp, name), rendered.html, { encoding: 'utf8', flag: 'wx' });
+        await link(path.join(temp, name), path.join(finalDirectory, name));
     }
     catch (error) {
-        if (created) {
-            const failures = [];
-            for (const file of published) {
-                try {
-                    await removePublishedFile(path.join(finalDirectory, file.name), file.identity);
-                }
-                catch (cleanupError) {
-                    failures.push(String(cleanupError));
-                }
+        let folderChecked = false;
+        try {
+            await checkFolder(finalDirectory, identity);
+            folderChecked = true;
+            if (!markdownSaved) {
+                await writeFile(path.join(finalDirectory, markdownFilename(name)), markdown, { encoding: 'utf8', flag: 'wx' });
+                markdownSaved = true;
             }
-            try {
-                await rmdir(finalDirectory);
+            if (!metadataSaved) {
+                const metadata = { version: metadataVersion, filename: name, theme };
+                await writeFile(path.join(finalDirectory, metadataName), JSON.stringify(metadata), { encoding: 'utf8', flag: 'wx' });
+                metadataSaved = true;
             }
-            catch (cleanupError) {
-                failures.push(String(cleanupError));
-            }
-            if (failures.length)
-                throw new Error(`Creation failed (${String(error)}); cleanup incomplete in ${finalDirectory}: ${failures.join('; ')}`);
+            throw new RecoveryError(error, { workDir, markdownPath: publicPath(workDir, markdownFilename(name)) });
         }
-        throw error;
+        catch (saveError) {
+            if (saveError instanceof RecoveryError)
+                throw saveError;
+            throw new RecoveryError(error, folderChecked && markdownSaved ? { workDir, markdownPath: publicPath(workDir, markdownFilename(name)) } : undefined, saveError);
+        }
     }
     finally {
-        await rm(temp, { recursive: true, force: true });
+        if (tempCreated)
+            await checkFolder(finalDirectory, identity).then(() => rm(temp, { recursive: true, force: true })).catch(() => undefined);
     }
     return { ...pathsResult(workDir, name), warnings };
 }
@@ -776,39 +810,74 @@ async function locateExisting(workDir) {
         if (candidate.version !== metadataVersion || typeof candidate.filename !== 'string' || !isSafeHtmlFilename(candidate.filename) || outputFilename(candidate.filename) !== candidate.filename || !themeSchema.safeParse(candidate.theme).success)
             throw new Error('Slide metadata has an unsupported version or invalid filename/theme.');
         const md = markdownFilename(candidate.filename);
-        if (!await regularFile(folder, candidate.filename) || !await regularFile(folder, md))
-            throw new Error('The HTML/Markdown pair recorded in slide metadata is missing or unsafe.');
-        return { folder, filename: candidate.filename, theme: candidate.theme };
+        if (!await regularFile(folder, md))
+            throw new Error('The Markdown recorded in slide metadata is missing or unsafe.');
+        const hasHtml = await existingTarget(folder, candidate.filename);
+        if (hasHtml && !await regularFile(folder, candidate.filename))
+            throw new Error('The HTML recorded in slide metadata is unsafe.');
+        return { folder, filename: candidate.filename, theme: candidate.theme, hasHtml, identity: folderInfo };
     }
     const entries = await readdir(folder, { withFileTypes: true });
     if (entries.some(entry => entry.isSymbolicLink() && /\.(?:html|md)$/i.test(entry.name)))
         throw new Error('Legacy slide folder contains symbolic links that could make its target ambiguous.');
     const htmlFiles = entries.filter(entry => entry.isFile() && entry.name.toLowerCase().endsWith('.html')).map(entry => entry.name);
-    const markdownFiles = entries.filter(entry => entry.isFile() && entry.name.toLowerCase().endsWith('.md')).map(entry => entry.name);
+    const markdownFiles = entries.filter(entry => entry.isFile() && entry.name.toLowerCase().endsWith('.md') && (!/^failed-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\.md$/i.test(entry.name) || htmlFiles.some(name => markdownFilename(name) === entry.name))).map(entry => entry.name);
     const pairs = htmlFiles.filter(name => markdownFiles.includes(markdownFilename(name)));
     if (pairs.length !== 1 || htmlFiles.length !== 1 || markdownFiles.length !== 1 || !isSafeHtmlFilename(pairs[0]) || !await regularFile(folder, pairs[0]) || !await regularFile(folder, markdownFilename(pairs[0])))
         throw new Error('Legacy slide folder must contain exactly one safe HTML/Markdown pair.');
-    return { folder, filename: pairs[0], theme: undefined };
+    return { folder, filename: pairs[0], theme: undefined, hasHtml: true, identity: folderInfo };
 }
-async function reviseSlide(workDir, markdown, requestedFilename, requestedTheme) {
-    const images = preflightImages(markdown);
+async function reviseSlide(workDir, suppliedMarkdown, requestedFilename, requestedTheme, markdownPath) {
     const name = outputFilename(requestedFilename);
     const existing = await locateExisting(workDir);
+    let markdown = suppliedMarkdown;
+    if (markdown === undefined) {
+        if (!markdownPath)
+            throw new Error('Provide markdown or a failed-attempt markdownPath.');
+        const attemptName = markdownPath === publicPath(workDir, markdownFilename(existing.filename))
+            ? markdownFilename(existing.filename)
+            : /^(failed-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\.md)$/i.exec(markdownPath)?.[1]
+                ?? /(?:^|[\\/])(failed-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\.md)$/i.exec(markdownPath)?.[1];
+        if (!attemptName || (markdownPath !== attemptName && markdownPath !== publicPath(workDir, attemptName)))
+            throw new Error('markdownPath must identify Markdown in this workDir.');
+        await checkFolder(existing.folder, existing.identity);
+        const attemptPath = path.join(existing.folder, attemptName);
+        const before = await lstat(attemptPath);
+        if (!before.isFile() || before.isSymbolicLink())
+            throw new Error('Failed attempt must be a regular file.');
+        const handle = await open(attemptPath, constants.O_RDONLY | (constants.O_NOFOLLOW || 0));
+        try {
+            const opened = await handle.stat();
+            if (!opened.isFile() || opened.dev !== before.dev || opened.ino !== before.ino)
+                throw new Error('Failed attempt changed while opening.');
+            markdown = await handle.readFile('utf8');
+        }
+        finally {
+            await handle.close();
+        }
+    }
     const theme = requestedTheme ?? existing.theme ?? defaultTheme;
     const oldMarkdown = markdownFilename(existing.filename);
     const newMarkdown = markdownFilename(name);
     const temp = path.join(existing.folder, `.revise-${randomBytes(12).toString('hex')}.tmp`);
-    await mkdir(temp, { recursive: false });
+    let tempCreated = false;
     let preserveTemp = false;
     let warnings = [];
     try {
+        await checkFolder(existing.folder, existing.identity);
+        await mkdir(temp, { recursive: false });
+        tempCreated = true;
+        const images = preflightImages(markdown);
         const rendered = await renderMarkdown(markdown, theme, temp, images);
         warnings = rendered.warnings;
         await writeFile(path.join(temp, name), rendered.html, { encoding: 'utf8', flag: 'wx' });
         await writeFile(path.join(temp, newMarkdown), markdown, { encoding: 'utf8', flag: 'wx' });
         const metadata = { version: metadataVersion, filename: name, theme };
         await writeFile(path.join(temp, metadataName), JSON.stringify(metadata), { encoding: 'utf8', flag: 'wx' });
-        const oldNames = [existing.filename, oldMarkdown];
+        await checkFolder(existing.folder, existing.identity);
+        const oldNames = existing.hasHtml ? [existing.filename, oldMarkdown] : [oldMarkdown];
+        if (!existing.hasHtml && await existingTarget(existing.folder, existing.filename))
+            throw new Error('The missing HTML target appeared during revision.');
         const metadataExists = await existingTarget(existing.folder, metadataName);
         if (metadataExists !== (existing.theme !== undefined))
             throw new Error('Slide metadata changed during revision.');
@@ -821,7 +890,7 @@ async function reviseSlide(workDir, markdown, requestedFilename, requestedTheme)
             if (!oldNames.includes(file) && await existingTarget(existing.folder, file))
                 throw new Error('Requested filename collides with an existing file in the work directory.');
         }
-        for (const file of [existing.filename, oldMarkdown]) {
+        for (const file of existing.hasHtml ? [existing.filename, oldMarkdown] : [oldMarkdown]) {
             if (!await regularFile(existing.folder, file))
                 throw new Error(`Existing slide file is missing or unsafe: ${file}`);
         }
@@ -835,9 +904,10 @@ async function reviseSlide(workDir, markdown, requestedFilename, requestedTheme)
                 backups.push(file);
             }
             for (const file of [name, newMarkdown, metadataName]) {
+                const source = path.join(temp, file);
+                const info = await lstat(source);
                 const destination = path.join(existing.folder, file);
-                await copyFile(path.join(temp, file), destination, constants.COPYFILE_EXCL);
-                const info = await lstat(destination);
+                await link(source, destination);
                 published.push({ name: file, identity: { dev: info.dev, ino: info.ino } });
             }
         }
@@ -853,7 +923,7 @@ async function reviseSlide(workDir, markdown, requestedFilename, requestedTheme)
             }
             for (let index = backups.length - 1; index >= 0; index--) {
                 try {
-                    await copyFile(path.join(backupFolder, String(index)), path.join(existing.folder, backups[index]), constants.COPYFILE_EXCL);
+                    await link(path.join(backupFolder, String(index)), path.join(existing.folder, backups[index]));
                 }
                 catch (rollbackError) {
                     rollbackErrors.push(String(rollbackError));
@@ -866,20 +936,47 @@ async function reviseSlide(workDir, markdown, requestedFilename, requestedTheme)
             throw error;
         }
     }
+    catch (error) {
+        try {
+            await checkFolder(existing.folder, existing.identity);
+            let attempt;
+            for (;;) {
+                attempt = `failed-${randomUUID()}.md`;
+                try {
+                    await writeFile(path.join(existing.folder, attempt), markdown, { encoding: 'utf8', flag: 'wx' });
+                    break;
+                }
+                catch (saveError) {
+                    if (saveError.code !== 'EEXIST')
+                        throw saveError;
+                }
+            }
+            throw new RecoveryError(error, { workDir, markdownPath: publicPath(workDir, attempt) });
+        }
+        catch (saveError) {
+            if (saveError instanceof RecoveryError)
+                throw saveError;
+            throw new RecoveryError(error, undefined, saveError);
+        }
+    }
     finally {
-        if (!preserveTemp)
-            await rm(temp, { recursive: true, force: true });
+        if (tempCreated && !preserveTemp)
+            await checkFolder(existing.folder, existing.identity).then(() => rm(temp, { recursive: true, force: true })).catch(() => undefined);
     }
     return { ...pathsResult(workDir, name), warnings };
 }
 function toolError(error) {
-    const errorMessage = error instanceof Error ? error.message : String(error);
-    const validationError = error instanceof ContentValidationError;
+    const recovery = error instanceof RecoveryError ? error : undefined;
+    const original = recovery ? recovery.original : error;
+    const errorMessage = original instanceof Error ? original.message : String(original);
+    const validationError = original instanceof ContentValidationError;
     const details = validationError
-        ? { code: error.code, reason: error.reason, details: error.details ?? getValidationHint(error.reason) }
+        ? { code: original.code, reason: original.reason, details: original.details ?? getValidationHint(original.reason) }
         : { code: 'SLIDE_GENERATION_FAILED', reason: errorMessage };
-    console.error('Slide conversion failed:', error);
-    return { isError: true, content: [{ type: 'text', text: `スライドの生成・修正に失敗しました。原因: ${errorMessage}` }], structuredContent: details };
+    const saveCode = recovery?.saveError && typeof recovery.saveError === 'object' && 'code' in recovery.saveError && typeof recovery.saveError.code === 'string' && /^[A-Z0-9_]+$/.test(recovery.saveError.code) ? recovery.saveError.code : undefined;
+    const saveFailure = recovery?.saveError === undefined ? undefined : `Markdown/metadata recovery save failed${saveCode ? ` (${saveCode})` : ''}.`;
+    console.error('Slide conversion failed:', original, recovery?.saveError);
+    return { isError: true, content: [{ type: 'text', text: `スライドの生成・修正に失敗しました。原因: ${errorMessage}${saveFailure ? ` ${saveFailure}` : ''}${recovery?.recovery ? ' markdownPath の内容を読み、修正した Markdown 全文を revise_marp_slide に渡してください。' : ''}` }], structuredContent: { ...details, ...recovery?.recovery, ...(saveFailure ? { saveError: saveFailure } : {}) } };
 }
 const server = new McpServer({ name: 'marp-mcp', version: '1.0.0' });
 const sharedSchema = {
@@ -888,7 +985,7 @@ const sharedSchema = {
     theme: themeSchema.optional().describe('スライドテーマ'),
 };
 server.registerTool('create_marp_slide', {
-    description: 'Marp形式のMarkdownからHTMLスライドを生成します。返されたmarkdownPathを読み、最終応答にworkDir・htmlPath・markdownPathを含めてください。',
+    description: 'Marp Markdownから単独HTMLを生成します。Markdown画像 ![alt](https://...) は信頼済みホストから直接取得するか、MARP_ENABLE_EXTERNAL_IMAGES=true の場合のみimgproxy経由で取得できます。生HTMLの <img src="https://..."> やCSS外部URLは使用できずエラーになります。失敗時は返却されたmarkdownPathを修正して再試行できます。',
     inputSchema: sharedSchema,
 }, async ({ markdown, filename, theme }) => {
     try {
@@ -900,14 +997,16 @@ server.registerTool('create_marp_slide', {
     }
 });
 server.registerTool('revise_marp_slide', {
-    description: '既存スライドを修正します。workDirで対象を指定し、修正版Markdown全文を渡してください。',
+    description: '既存スライドを修正します。workDirと修正版Markdown全文、または保存されたmarkdownPathを指定してください。Markdown画像 ![alt](https://...) がサポート対象です。生HTMLの <img src="https://..."> やCSS外部URLは使用できず、エラー応答に理由と修正ヒントが含まれます。',
     inputSchema: {
         workDir: z.string().describe('create_marp_slideが返したGUID'),
         ...sharedSchema,
+        markdown: sharedSchema.markdown.optional(),
+        markdownPath: z.string().optional().describe('保存されたMarkdownのパス、または失敗した修正のファイル名（markdown省略時）'),
     },
-}, async ({ workDir, markdown, filename, theme }) => {
+}, async ({ workDir, markdown, filename, theme, markdownPath }) => {
     try {
-        const result = await serialize(() => reviseSlide(workDir, markdown, filename, theme));
+        const result = await serialize(() => reviseSlide(workDir, markdown, filename, theme, markdownPath));
         return { structuredContent: result, content: [{ type: 'text', text: `${JSON.stringify(result, null, 2)}\nユーザーへの最終応答に workDir、htmlPath、markdownPath を必ず記載し、warnings があれば画像の省略と理由を説明してください。markdownPath の内容を読み、必要な修正後は revise_marp_slide に Markdown 全文を渡してください。` }] };
     }
     catch (error) {

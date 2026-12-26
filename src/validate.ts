@@ -33,6 +33,7 @@ function addErrorDetails(error: unknown, details: string): never {
 }
 
 export function getValidationHint(reason: string): string {
+  if (reason === 'external HTML resource: src') return 'Raw HTML images such as <img src="https://..."> cannot use external URLs. Replace them with Markdown image syntax ![alt](https://...) using a trusted host or an enabled imgproxy, use a supported base64 data URI, or remove the image.';
   if (/resource|image/i.test(reason)) return 'Use a supported data URI or remove the external resource; ordinary hyperlinks are allowed.';
   if (/script|event|active|HTML element|attribute/i.test(reason)) return 'Remove scripts, event-handler attributes, or unsupported active HTML elements.';
   if (/CSS|style|directive|ambiguous/i.test(reason)) return 'Simplify the CSS/directive to static declarations without nested rules, at-rules, or external URLs.';
