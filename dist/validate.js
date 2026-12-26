@@ -30,7 +30,7 @@ function addErrorDetails(error, details) {
 }
 export function getValidationHint(reason) {
     if (reason === 'external HTML resource: src')
-        return 'Raw HTML images such as <img src="https://..."> cannot use external URLs. Replace them with Markdown image syntax ![alt](https://...) using a trusted host or an enabled imgproxy, use a supported base64 data URI, or remove the image.';
+        return 'Only HTTP(S) image URLs in Markdown images and HTML img src can be processed through imgproxy; remove other external resources.';
     if (/resource|image/i.test(reason))
         return 'Use a supported data URI or remove the external resource; ordinary hyperlinks are allowed.';
     if (/script|event|active|HTML element|attribute/i.test(reason))
@@ -70,7 +70,7 @@ const marpScriptHash = 'fbb43923ad5ef1bb63fc9ec939d244c3afc717f4fba3016170e5aeca
 function sha256(text) {
     return createHash('sha256').update(text, 'utf8').digest('hex');
 }
-function checkCssValue(value, marp = false, property = '') {
+function checkCssValue(value, marp = false, property = '', allowDataImages = true) {
     // Normalize CSS escapes before parsing so escaped function names and protocols
     // are inspected. Reject comments and malformed escapes rather than guess how
     // the browser tokenizes them.
@@ -88,7 +88,7 @@ function checkCssValue(value, marp = false, property = '') {
             const body = valueParser.stringify(node.nodes).trim();
             const url = /^(?:"([^"]*)"|'([^']*)')$/.exec(body);
             const resource = url ? url[1] ?? url[2] : body;
-            if (!safeResource(resource) && !(marp && marpIconHashes.has(sha256(resource))))
+            if (!(allowDataImages && safeResource(resource)) && !(marp && marpIconHashes.has(sha256(resource))))
                 reject('external CSS resource');
             return false;
         }
@@ -100,7 +100,7 @@ function checkCssValue(value, marp = false, property = '') {
             reject('unsupported CSS function');
     });
 }
-function validateCss(css, inline = false, marp = false) {
+function validateCss(css, inline = false, marp = false, allowDataImages = true) {
     try {
         const root = postcss.parse(inline ? `x{${css}}` : css);
         if (inline && (root.nodes.length !== 1 || root.first?.type !== 'rule' || root.first.selector !== 'x' || root.first.nodes?.some(node => node.type === 'rule' || node.type === 'atrule'))) {
@@ -123,7 +123,7 @@ function validateCss(css, inline = false, marp = false) {
             try {
                 if (/\\|\/\*/.test(decl.prop) || /^(?:behavior|-moz-binding)$/i.test(decl.prop))
                     reject('unsupported CSS property');
-                checkCssValue(decl.value, marp, decl.prop);
+                checkCssValue(decl.value, marp, decl.prop, allowDataImages);
             }
             catch (error) {
                 addErrorDetails(error, `CSS property "${decl.prop}" has rejected value "${decl.value.slice(0, 160)}".`);
@@ -139,7 +139,7 @@ function validateCss(css, inline = false, marp = false) {
 const forbiddenTags = new Set(['script', 'iframe', 'frame', 'frameset', 'object', 'embed', 'applet', 'base', 'link', 'meta', 'form', 'input', 'button', 'textarea', 'select', 'option', 'portal', 'video', 'audio', 'source', 'track', 'picture', 'svg', 'math', 'template', 'noscript']);
 const allowedTags = new Set(['html', 'head', 'body', 'title', 'style', 'main', 'article', 'section', 'nav', 'aside', 'header', 'footer', 'address', 'div', 'span', 'p', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'hgroup', 'ul', 'ol', 'li', 'dl', 'dt', 'dd', 'blockquote', 'pre', 'code', 'em', 'strong', 'b', 'i', 's', 'del', 'ins', 'mark', 'small', 'sub', 'sup', 'br', 'hr', 'a', 'img', 'figure', 'figcaption', 'table', 'thead', 'tbody', 'tfoot', 'tr', 'th', 'td', 'caption', 'colgroup', 'col', 'details', 'summary', 'kbd', 'samp', 'var', 'abbr', 'time', 'q', 'dfn', 'bdi', 'bdo', 'ruby', 'rt', 'rp', 'wbr', 's']);
 const resourceAttributes = new Set(['src', 'srcset', 'imagesrcset', 'poster', 'background', 'data', 'codebase', 'archive', 'manifest', 'action', 'formaction', 'ping', 'cite', 'longdesc', 'usemap', 'profile', 'icon', 'lowsrc', 'dynsrc', 'attributionsrc']);
-function validateHtml(html, fragment, options = {}, marp = false) {
+function validateHtml(html, fragment, options = {}, marp = false, allowDataImages = true) {
     const errors = [];
     const config = { sourceCodeLocationInfo: true, onParseError: (error) => errors.push(error.code) };
     const tree = fragment ? parseFragment(html, config) : parse(html, config);
@@ -201,18 +201,18 @@ function validateHtml(html, fragment, options = {}, marp = false) {
                 if (attr.namespace || name.startsWith('on') || name === 'srcdoc' || name === 'is' || name === 'http-equiv')
                     reject(`active HTML attribute: ${name}`);
                 if (name === 'style')
-                    validateCss(attr.value, true, marp);
+                    validateCss(attr.value, true, marp, allowDataImages);
                 else if (name === 'href') {
                     if (tag !== 'a' || !safeLink(attr.value))
                         reject('unsafe hyperlink');
                 }
                 else if (resourceAttributes.has(name)) {
-                    if (!(tag === 'img' && name === 'src' && safeResource(attr.value)))
+                    if (!(tag === 'img' && name === 'src' && allowDataImages && safeResource(attr.value)))
                         reject(`external HTML resource: ${name}`);
                 }
             }
             if (tag === 'style') {
-                validateCss(element.childNodes.map(child => 'value' in child ? child.value : '').join(''), false, marp);
+                validateCss(element.childNodes.map(child => 'value' in child ? child.value : '').join(''), false, marp, allowDataImages);
             }
         }
         if ('childNodes' in node)
@@ -247,7 +247,7 @@ export function validateMarpHtml(html) {
         reject('HTML must be a string');
     validateHtml(html, false, {}, true);
 }
-function checkDirectiveValue(key, value) {
+function checkDirectiveValue(key, value, allowDataImages) {
     const name = key.replace(/^_/, '').toLowerCase();
     const directiveNames = ['headingdivider', 'style', 'theme', 'lang', 'backgroundcolor', 'backgroundimage', 'backgroundposition', 'backgroundrepeat', 'backgroundsize', 'class', 'color', 'footer', 'header', 'paginate'];
     if (!directiveNames.includes(name))
@@ -257,7 +257,7 @@ function checkDirectiveValue(key, value) {
         if (/[;{}]/.test(value))
             reject('ambiguous directive value', `Front matter directive "${key}" contains CSS delimiters: "${value.slice(0, 160)}".`);
         try {
-            validateCss(`--directive:${value}`, true);
+            validateCss(`--directive:${value}`, true, false, allowDataImages);
         }
         catch (error) {
             addErrorDetails(error, `Front matter directive "${key}" has rejected value "${value.slice(0, 160)}".`);
@@ -270,7 +270,7 @@ function checkDirectiveValue(key, value) {
         if (typeof value !== 'string')
             reject('invalid style directive', `Front matter directive "${key}" must be a CSS string.`);
         try {
-            validateCss(value);
+            validateCss(value, false, false, allowDataImages);
         }
         catch (error) {
             addErrorDetails(error, `Front matter directive "${key}" contains rejected CSS: "${value.slice(0, 200)}".`);
@@ -282,7 +282,7 @@ function checkDirectiveValue(key, value) {
         if (/[;{}]/.test(value))
             reject('invalid CSS directive', `Front matter directive "${key}" contains CSS delimiters: "${value.slice(0, 160)}".`);
         try {
-            checkCssValue(value);
+            checkCssValue(value, false, '', allowDataImages);
         }
         catch (error) {
             addErrorDetails(error, `Front matter directive "${key}" has rejected value "${value.slice(0, 160)}".`);
@@ -291,10 +291,10 @@ function checkDirectiveValue(key, value) {
     else if (name === 'header' || name === 'footer') {
         if (typeof value !== 'string')
             reject('invalid Markdown directive');
-        validateHtml(markdownParser.renderInline(value), true);
+        validateHtml(markdownParser.renderInline(value), true, {}, false, allowDataImages);
     }
 }
-function checkDirectives(text) {
+function checkDirectives(text, allowDataImages) {
     const doc = parseDocument(text, { uniqueKeys: true });
     if (doc.errors.length || (doc.contents && !isMap(doc.contents)))
         reject('invalid YAML directives');
@@ -303,16 +303,16 @@ function checkDirectives(text) {
     const value = doc.toJS({ maxAliasCount: 100 });
     if (value && typeof value === 'object') {
         for (const [key, item] of Object.entries(value))
-            checkDirectiveValue(key, item);
+            checkDirectiveValue(key, item, allowDataImages);
     }
 }
 /** Validate untrusted Marp Markdown, including front matter and directives. */
-export function validateMarkdown(markdown) {
+export function validateMarkdown(markdown, allowDataImages = true) {
     if (typeof markdown !== 'string')
         reject('Markdown must be a string');
     const front = /^\uFEFF?---[\t ]*\r?\n((?:[^\n]*\n)*?)(?:---|\.\.\.)[\t ]*(?:\r?\n|$)/.exec(markdown);
     if (front) {
-        checkDirectives(front[1]);
+        checkDirectives(front[1], allowDataImages);
         markdown = markdown.slice(front[0].length);
     }
     else if (/^\uFEFF?---[\t ]*(?:\r|\n)/.test(markdown)) {
@@ -328,7 +328,7 @@ export function validateMarkdown(markdown) {
                     // Non-directive comments are presenter notes, not YAML.
                     const doc = parseDocument(text, { uniqueKeys: true });
                     if (!doc.errors.length && isMap(doc.contents))
-                        checkDirectives(text);
+                        checkDirectives(text, allowDataImages);
                     else if (/(?:style|backgroundImage|backgroundColor|backgroundPosition|backgroundRepeat|backgroundSize|color|header|footer)/i.test(text))
                         reject('ambiguous directive comment');
                 }
@@ -338,5 +338,5 @@ export function validateMarkdown(markdown) {
         }
     }
     inspectTokens(tokens);
-    validateHtml(markdownParser.renderer.render(tokens, markdownParser.options, {}), true);
+    validateHtml(markdownParser.renderer.render(tokens, markdownParser.options, {}), true, {}, false, allowDataImages);
 }

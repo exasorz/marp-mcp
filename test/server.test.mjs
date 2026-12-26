@@ -1,7 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtemp, readFile, readdir, rm, writeFile, mkdir, symlink } from 'node:fs/promises';
-import os from 'node:os';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
@@ -10,12 +9,12 @@ import { StdioClientTransport, getDefaultEnvironment } from '@modelcontextprotoc
 const serverPath = path.resolve('dist/index.js');
 
 test('MCP stdio converts slides and enforces output and resource rules', async (t) => {
-  const dir = await mkdtemp(path.join(os.tmpdir(), 'marp-mcp-test-'));
+  const dir = await mkdtemp(path.join(path.resolve('.'), 'marp-mcp-test-'));
   const client = new Client({ name: 'test', version: '1.0' });
   const transport = new StdioClientTransport({ command: process.execPath, args: [serverPath], env: { ...getDefaultEnvironment(), MARP_OUTPUT_DIR: dir, MARP_DEFAULT_THEME: 'gaia', MARP_BASE_URI: 'https://example.test/slides/' }, stderr: 'pipe' });
   t.after(async () => { await client.close(); await rm(dir, { recursive: true, force: true }); });
   await client.connect(transport);
-  assert.deepEqual((await client.listTools()).tools.map(tool => tool.name).sort(), ['create_marp_slide', 'revise_marp_slide']);
+  assert.deepEqual((await client.listTools()).tools.map(tool => tool.name).sort(), ['convert_image', 'create_marp_slide', 'revise_marp_slide']);
   const call = (arguments_) => client.callTool({ name: 'create_marp_slide', arguments: arguments_ });
   const original = '---\ntitle: hello\nmarp: false\n---\n# Hello\n\n<b>World</b>';
   const created = await call({ markdown: original, filename: '../hello name' });
@@ -25,14 +24,14 @@ test('MCP stdio converts slides and enforces output and resource rules', async (
   assert.match(text, /%20/);
   assert.match(text, /最終応答/);
   const data = JSON.parse(text.slice(0, text.indexOf('\nユーザー')));
-  const guid = data.workDir;
+  assert.match(data.workDir, /^\/[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+  const guid = data.workDir.slice(1);
+  assert.equal(data.htmlPath, `https://example.test/slides/${guid}/--hello%20name.html`);
+  assert.equal(data.markdownPath, `https://example.test/slides/${guid}/--hello%20name.md`);
   const outputFolder = path.join(dir, guid);
-  assert.match(guid, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
   const htmlFile = path.join(outputFolder, '--hello name.html');
   const markdownFile = path.join(outputFolder, '--hello name.md');
-  assert.equal(data.markdownPath, `https://example.test/slides/${guid}/--hello%20name.md`);
   assert.equal(await readFile(markdownFile, 'utf8'), original);
-  assert.equal(data.htmlPath, `https://example.test/slides/${guid}/--hello%20name.html`);
   let html = await readFile(htmlFile, 'utf8');
   assert.match(html, /Hello/);
   assert.match(html, /<b>World<\/b>/);
@@ -40,15 +39,15 @@ test('MCP stdio converts slides and enforces output and resource rules', async (
   const replaced = await call({ markdown: '# Second', filename: '../hello name', theme: 'uncover' });
   assert.notEqual(replaced.isError, true, replaced.content[0].text);
   const second = JSON.parse(replaced.content[0].text.slice(0, replaced.content[0].text.indexOf('\nユーザー')));
-  assert.notEqual(second.workDir, guid);
-  assert.equal(await readFile(path.join(dir, second.workDir, '--hello name.md'), 'utf8'), '# Second');
-  html = await readFile(path.join(dir, second.workDir, '--hello name.html'), 'utf8');
+  assert.notEqual(second.workDir, data.workDir);
+  assert.equal(await readFile(path.join(dir, path.basename(second.workDir), '--hello name.md'), 'utf8'), '# Second');
+  html = await readFile(path.join(dir, path.basename(second.workDir), '--hello name.html'), 'utf8');
   assert.match(html, /Second/);
   assert.match(html, /uncover/i);
   assert.match(await readFile(htmlFile, 'utf8'), /Hello/);
   const invalid = await call({ markdown: '# X', filename: 'invalid', theme: 'unknown' });
   assert.equal(invalid.isError, true);
-  for (const markdown of ['<script>alert(1)</script>', '<img src="https://example.test/a.png">', '<style>@import "https://example.test/a.css";</style>']) {
+  for (const markdown of ['<script>alert(1)</script>', '<img src="https://example.test/a.png" onerror="alert(1)">', '<img src="https://example.test/a.png" srcset="https://example.test/b.png 2x">', '<style>@import "https://example.test/a.css";</style>']) {
     const result = await call({ markdown, filename: 'unsafe' });
     assert.equal(result.isError, true, markdown);
     assert.match(result.content[0].text, /原因:/);
@@ -56,13 +55,6 @@ test('MCP stdio converts slides and enforces output and resource rules', async (
     assert.ok(result.structuredContent.reason);
     assert.ok(result.structuredContent.details);
   }
-  const rawHtmlImage = await call({ filename: 'unsafe', markdown: '<img src="https://example.test/photo.png">' });
-  assert.equal(rawHtmlImage.isError, true);
-  assert.match(rawHtmlImage.structuredContent.details, /<img src="https:\/\/\.\.\.">/);
-  assert.match(rawHtmlImage.structuredContent.details, /Markdown image syntax/);
-  const toolDescriptions = (await client.listTools()).tools;
-  assert.match(toolDescriptions.find(tool => tool.name === 'create_marp_slide').description, /<img src=/);
-  assert.match(toolDescriptions.find(tool => tool.name === 'revise_marp_slide').description, /<img src=/);
   const unsafeCss = await call({ filename: 'unsafe', markdown: '<div style="color:red} x{background:url(https://example.test/x)">x</div>' });
   assert.equal(unsafeCss.isError, true);
   assert.match(unsafeCss.structuredContent.details, /https:\/\/example\.test\/x/);
@@ -74,7 +66,7 @@ test('MCP stdio converts slides and enforces output and resource rules', async (
 });
 
 test('revision preserves identity, theme, and contents on failure; supports renames', async (t) => {
-  const dir = await mkdtemp(path.join(os.tmpdir(), 'marp-revise-test-'));
+  const dir = await mkdtemp(path.join(path.resolve('.'), 'marp-revise-test-'));
   const client = new Client({ name: 'test', version: '1.0' });
   const transport = new StdioClientTransport({ command: process.execPath, args: [serverPath], env: { ...getDefaultEnvironment(), MARP_OUTPUT_DIR: dir, MARP_DEFAULT_THEME: 'default', MARP_BASE_URI: 'https://example.test/slides' }, stderr: 'pipe' });
   t.after(async () => { await client.close(); await rm(dir, { recursive: true, force: true }); });
@@ -84,7 +76,7 @@ test('revision preserves identity, theme, and contents on failure; supports rena
   const result = await call('create_marp_slide', { filename: 'first', markdown: '# Original', theme: 'uncover' });
   assert.notEqual(result.isError, true, result.content[0].text);
   const created = unpack(result);
-  const workdir = path.join(dir, created.workDir);
+  const workdir = path.join(dir, path.basename(created.workDir));
   const updatedResult = await call('revise_marp_slide', { workDir: created.workDir, filename: 'first', markdown: '# Revised' });
   assert.notEqual(updatedResult.isError, true, updatedResult.content[0].text);
   const updated = unpack(updatedResult);
@@ -102,8 +94,8 @@ test('revision preserves identity, theme, and contents on failure; supports rena
   assert.notEqual(renamed.isError, true, renamed.content[0].text);
   const changed = unpack(renamed);
   assert.equal(changed.workDir, created.workDir);
-  assert.equal(changed.markdownPath, `https://example.test/slides/${created.workDir}/new%20name.md`);
-  assert.equal(changed.htmlPath, `https://example.test/slides/${created.workDir}/new%20name.html`);
+  assert.equal(changed.markdownPath, `https://example.test/slides${created.workDir}/new%20name.md`);
+  assert.equal(changed.htmlPath, `https://example.test/slides${created.workDir}/new%20name.html`);
   assert.equal(await readFile(path.join(workdir, 'new name.md'), 'utf8'), '# Renamed');
   assert.match(await readFile(path.join(workdir, 'new name.html'), 'utf8'), /gaia/i);
   assert.equal((await readdir(workdir)).includes('first.md'), false);
@@ -135,30 +127,31 @@ test('revision preserves identity, theme, and contents on failure; supports rena
 });
 
 test('failed slide generation persists source Markdown and supports recovery', async (t) => {
-  const dir = await mkdtemp(path.join(os.tmpdir(), 'marp-failure-test-'));
+  const dir = await mkdtemp(path.join(path.resolve('.'), 'marp-failure-test-'));
   const client = new Client({ name: 'test', version: '1.0' });
   const transport = new StdioClientTransport({ command: process.execPath, args: [serverPath], env: { ...getDefaultEnvironment(), MARP_OUTPUT_DIR: dir }, stderr: 'pipe' });
   t.after(async () => { await client.close(); await rm(dir, { recursive: true, force: true }); });
   await client.connect(transport);
-  const markdown = '# Problem\n\n<img src="https://example.test/image.png">';
+  const markdown = '# Problem\n\n<script>alert(1)</script>';
   const failed = await client.callTool({ name: 'create_marp_slide', arguments: { filename: 'draft', markdown, theme: 'gaia' } });
   assert.equal(failed.isError, true);
-  assert.match(failed.content[0].text, /external HTML resource: src/);
+  assert.equal(failed.structuredContent.code, 'UNSAFE_STANDALONE_CONTENT');
   const details = failed.structuredContent;
-  assert.match(details.workDir, /^[0-9a-f-]{36}$/);
-  assert.equal(details.markdownPath, path.join(dir, details.workDir, 'draft.md'));
-  assert.equal(await readFile(details.markdownPath, 'utf8'), markdown);
-  assert.ok(!(await readdir(path.join(dir, details.workDir))).includes('draft.html'));
+  assert.match(details.workDir, /^\/[0-9a-f-]{36}$/);
+  assert.equal(details.workDir, `/${path.basename(details.workDir)}`);
+  assert.equal(details.markdownPath, `/${path.basename(details.workDir)}/draft.md`);
+  assert.equal(await readFile(path.join(dir, path.basename(details.workDir), 'draft.md'), 'utf8'), markdown);
+  assert.ok(!(await readdir(path.join(dir, path.basename(details.workDir)))).includes('draft.html'));
   assert.match(failed.content[0].text, /revise_marp_slide/);
   const recovered = await client.callTool({ name: 'revise_marp_slide', arguments: { workDir: details.workDir, filename: 'draft', markdown: '# Fixed' } });
   assert.notEqual(recovered.isError, true, recovered.content[0].text);
-  assert.equal(await readFile(details.markdownPath, 'utf8'), '# Fixed');
-  assert.match(await readFile(path.join(dir, details.workDir, 'draft.html'), 'utf8'), /gaia/i);
+  assert.equal(await readFile(path.join(dir, path.basename(details.workDir), 'draft.md'), 'utf8'), '# Fixed');
+  assert.match(await readFile(path.join(dir, path.basename(details.workDir), 'draft.html'), 'utf8'), /gaia/i);
 });
 
 test('legacy directories and symbolic link targets are handled safely', async (t) => {
-  const dir = await mkdtemp(path.join(os.tmpdir(), 'marp-legacy-test-'));
-  const outside = await mkdtemp(path.join(os.tmpdir(), 'marp-outside-test-'));
+  const dir = await mkdtemp(path.join(path.resolve('.'), 'marp-legacy-test-'));
+  const outside = await mkdtemp(path.join(path.resolve('.'), 'marp-outside-test-'));
   const client = new Client({ name: 'test', version: '1.0' });
   const transport = new StdioClientTransport({ command: process.execPath, args: [serverPath], env: { ...getDefaultEnvironment(), MARP_OUTPUT_DIR: dir, MARP_DEFAULT_THEME: 'uncover' }, stderr: 'pipe' });
   t.after(async () => { await client.close(); await rm(dir, { recursive: true, force: true }); await rm(outside, { recursive: true, force: true }); });
@@ -192,8 +185,8 @@ test('legacy directories and symbolic link targets are handled safely', async (t
 });
 
 test('absolute filesystem and UNC base URI map public paths without copying', async (t) => {
-  for (const base of [path.join(os.tmpdir(), 'public-slides'), '\\\\server\\share\\slides']) {
-    const dir = await mkdtemp(path.join(os.tmpdir(), 'marp-public-test-'));
+  for (const base of [path.join(path.resolve('.'), 'public-slides'), '\\\\server\\share\\slides']) {
+    const dir = await mkdtemp(path.join(path.resolve('.'), 'marp-public-test-'));
     const client = new Client({ name: 'test', version: '1.0' });
     const transport = new StdioClientTransport({ command: process.execPath, args: [serverPath], env: { ...getDefaultEnvironment(), MARP_OUTPUT_DIR: dir, MARP_BASE_URI: base }, stderr: 'pipe' });
     try {
@@ -202,15 +195,15 @@ test('absolute filesystem and UNC base URI map public paths without copying', as
       assert.notEqual(result.isError, true, result.content[0].text);
       const data = JSON.parse(result.content[0].text.slice(0, result.content[0].text.indexOf('\nユーザー')));
       const pathFlavor = base.startsWith('\\\\') ? path.win32 : path;
-      assert.equal(data.htmlPath, pathFlavor.join(base, data.workDir, 'slide.html'));
-      assert.equal(data.markdownPath, pathFlavor.join(base, data.workDir, 'slide.md'));
-      assert.equal(await readFile(path.join(dir, data.workDir, 'slide.md'), 'utf8'), '# Hi');
+      assert.equal(data.htmlPath, pathFlavor.join(base, path.basename(data.workDir), 'slide.html'));
+      assert.equal(data.markdownPath, pathFlavor.join(base, path.basename(data.workDir), 'slide.md'));
+      assert.equal(await readFile(path.join(dir, path.basename(data.workDir), 'slide.md'), 'utf8'), '# Hi');
     } finally { await client.close(); await rm(dir, { recursive: true, force: true }); }
   }
 });
 
-test('public paths default to absolute output paths', async (t) => {
-  const dir = await mkdtemp(path.join(os.tmpdir(), 'marp-mcp-test-'));
+test('public paths default to output-root-relative paths', async (t) => {
+  const dir = await mkdtemp(path.join(path.resolve('.'), 'marp-mcp-test-'));
   const client = new Client({ name: 'test', version: '1.0' });
   const transport = new StdioClientTransport({ command: process.execPath, args: [serverPath], env: { ...getDefaultEnvironment(), MARP_OUTPUT_DIR: dir }, stderr: 'pipe' });
   t.after(async () => { await client.close(); await rm(dir, { recursive: true, force: true }); });
@@ -220,11 +213,16 @@ test('public paths default to absolute output paths', async (t) => {
   const result = await client.callTool({ name: 'create_marp_slide', arguments: { markdown: '# Safe', filename: 'slide' } });
   assert.notEqual(result.isError, true);
   const data = JSON.parse(result.content[0].text.slice(0, result.content[0].text.indexOf('\nユーザー')));
-  assert.equal(data.htmlPath, path.join(dir, data.workDir, 'slide.html'));
-  assert.equal(data.markdownPath, path.join(dir, data.workDir, 'slide.md'));
-  assert.equal(await readFile(data.markdownPath, 'utf8'), '# Safe');
-  assert.match(await readFile(data.htmlPath, 'utf8'), /Safe/);
-  const invalidPath = path.join(os.tmpdir(), 'marp-base-test-' + randomUUID());
+  assert.equal(data.htmlPath, `/${path.basename(data.workDir)}/slide.html`);
+  assert.equal(data.markdownPath, `/${path.basename(data.workDir)}/slide.md`);
+  assert.equal(await readFile(path.join(dir, path.basename(data.workDir), 'slide.md'), 'utf8'), '# Safe');
+  assert.match(await readFile(path.join(dir, path.basename(data.workDir), 'slide.html'), 'utf8'), /Safe/);
+  const reused = await client.callTool({ name: 'revise_marp_slide', arguments: { workDir: data.workDir, filename: 'slide', markdownPath: data.markdownPath } });
+  assert.notEqual(reused.isError, true, reused.content[0].text);
+  const legacy = await client.callTool({ name: 'revise_marp_slide', arguments: { workDir: path.basename(data.workDir), filename: 'slide', markdown: '# Legacy' } });
+  assert.notEqual(legacy.isError, true, legacy.content[0].text);
+  assert.equal(legacy.structuredContent.workDir, data.workDir);
+  const invalidPath = path.join(path.resolve('.'), 'marp-base-test-' + randomUUID());
   const invalidTransport = new StdioClientTransport({ command: process.execPath, args: [serverPath], env: { ...getDefaultEnvironment(), MARP_OUTPUT_DIR: invalidPath, MARP_BASE_URI: 'relative/path' }, stderr: 'pipe' });
   const invalidClient = new Client({ name: 'test', version: '1.0' });
   await assert.rejects(invalidClient.connect(invalidTransport));
