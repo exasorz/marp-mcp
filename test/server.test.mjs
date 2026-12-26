@@ -48,7 +48,7 @@ test('MCP stdio converts slides and enforces output and resource rules', async (
   assert.match(await readFile(htmlFile, 'utf8'), /Hello/);
   const invalid = await call({ markdown: '# X', filename: 'invalid', theme: 'unknown' });
   assert.equal(invalid.isError, true);
-  for (const markdown of ['![image](https://example.test/a.png)', '<script>alert(1)</script>', '<img src="https://example.test/a.png">', '<style>@import "https://example.test/a.css";</style>']) {
+  for (const markdown of ['<script>alert(1)</script>', '<img src="https://example.test/a.png">', '<style>@import "https://example.test/a.css";</style>']) {
     const result = await call({ markdown, filename: 'unsafe' });
     assert.equal(result.isError, true, markdown);
     assert.match(result.content[0].text, /原因:/);
@@ -87,7 +87,7 @@ test('revision preserves identity, theme, and contents on failure; supports rena
   assert.equal(await readFile(path.join(workdir, 'first.md'), 'utf8'), '# Revised');
   assert.match(await readFile(path.join(workdir, 'first.html'), 'utf8'), /uncover/i);
   const html = await readFile(path.join(workdir, 'first.html'), 'utf8');
-  const invalid = await call('revise_marp_slide', { workDir: created.workDir, filename: 'first', markdown: '![bad](https://example.test/bad.png)' });
+  const invalid = await call('revise_marp_slide', { workDir: created.workDir, filename: 'first', markdown: '<script>alert(1)</script>' });
   assert.equal(invalid.isError, true);
   assert.equal(await readFile(path.join(workdir, 'first.md'), 'utf8'), '# Revised');
   assert.equal(await readFile(path.join(workdir, 'first.html'), 'utf8'), html);

@@ -1,5 +1,7 @@
 #!/usr/bin/env node
-import { randomBytes, randomUUID } from 'node:crypto';
+import { createHmac, randomBytes, randomUUID } from 'node:crypto';
+import { isIP } from 'node:net';
+import MarkdownIt from 'markdown-it';
 import { constants } from 'node:fs';
 import { copyFile, lstat, mkdir, readFile, readdir, realpath, rename, rm, rmdir, unlink, writeFile } from 'node:fs/promises';
 import path from 'node:path';
@@ -78,9 +80,565 @@ function markdownFilename(htmlFilename) {
 function isSafeHtmlFilename(filename) {
     return filename.endsWith('.html') && filename.length > 5 && !/[\\/<>:"|?*\x00-\x1f\x7f]/.test(filename) && !/\.{2,}/.test(filename) && !/^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(filename) && !/[. ]\.html$/i.test(filename) && Array.from(filename.slice(0, -5)).length <= 180;
 }
-async function renderMarkdown(markdown, theme, directory) {
-    validateInputMarkdown(markdown);
-    const prepared = prepareMarkdown(markdown);
+const imageLimit = 10 * 1024 * 1024;
+const totalImageLimit = 20 * 1024 * 1024;
+const pngSignature = Buffer.from('89504e470d0a1a0a', 'hex');
+// MARP_ENABLE_EXTERNAL_IMAGES is exactly "true" or "false" (unset defaults to false).
+// MARP_TRUSTED_IMAGE_HOSTS is a comma-separated list of hosts or bracketed IPv6
+// addresses, optionally with ports; *.example.com matches subdomains only.
+function externalImagesEnabled() {
+    const value = process.env.MARP_ENABLE_EXTERNAL_IMAGES;
+    if (value === undefined || value === 'false')
+        return false;
+    if (value === 'true')
+        return true;
+    throw new Error('MARP_ENABLE_EXTERNAL_IMAGES must be exactly true or false.');
+}
+function trustedImageHosts() {
+    const value = process.env.MARP_TRUSTED_IMAGE_HOSTS;
+    if (value === undefined || value.trim() === '')
+        return [];
+    return value.split(',').map(entry => {
+        const host = entry.trim();
+        const match = /^(\*\.)?(\[[0-9a-f:.]+\]|[a-z0-9.-]+)(?::([0-9]+))?$/i.exec(host);
+        if (!match)
+            throw new Error('Invalid MARP_TRUSTED_IMAGE_HOSTS entry.');
+        const wildcard = !!match[1];
+        const rawHost = match[2].toLowerCase();
+        const port = match[3];
+        if (port !== undefined && (Number(port) < 1 || Number(port) > 65535 || !Number.isSafeInteger(Number(port))))
+            throw new Error('Invalid MARP_TRUSTED_IMAGE_HOSTS port.');
+        let hostname;
+        if (rawHost.startsWith('[')) {
+            if (wildcard || isIP(rawHost.slice(1, -1)) !== 6)
+                throw new Error('Invalid MARP_TRUSTED_IMAGE_HOSTS entry.');
+            hostname = new URL(`http://${rawHost}`).hostname;
+        }
+        else {
+            const ip = isIP(rawHost);
+            if (ip === 4) {
+                if (wildcard)
+                    throw new Error('Invalid MARP_TRUSTED_IMAGE_HOSTS entry.');
+                hostname = rawHost;
+            }
+            else {
+                if (rawHost.length > 253 || /^\d+(?:\.\d+)*$/.test(rawHost) || !rawHost.split('.').every(label => /^(?!-)[a-z0-9-]{1,63}(?<!-)$/.test(label)))
+                    throw new Error('Invalid MARP_TRUSTED_IMAGE_HOSTS entry.');
+                try {
+                    if (new URL(`http://${rawHost}`).hostname !== rawHost)
+                        throw new Error();
+                }
+                catch {
+                    throw new Error('Invalid MARP_TRUSTED_IMAGE_HOSTS entry.');
+                }
+                hostname = rawHost;
+            }
+        }
+        return { hostname, port: port === undefined ? undefined : String(Number(port)), wildcard };
+    });
+}
+const enableExternalImages = externalImagesEnabled();
+const trustedHosts = trustedImageHosts();
+let imageProxy;
+function isTrustedImageHost(url) {
+    const port = url.port || (url.protocol === 'https:' ? '443' : '80');
+    return trustedHosts.some(host => (host.port === undefined || host.port === port) && (host.wildcard
+        ? url.hostname.endsWith(`.${host.hostname}`) && url.hostname.length > host.hostname.length + 1
+        : url.hostname === host.hostname));
+}
+function checkedImageUrl(source) {
+    let url;
+    try {
+        url = new URL(source);
+    }
+    catch {
+        throw new Error('Invalid image URL.');
+    }
+    if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password)
+        throw new Error('Image URLs must use HTTP(S) without credentials.');
+    return url;
+}
+function preflightImages(markdown) {
+    const images = collectImages(markdown);
+    for (const image of images) {
+        const url = checkedImageUrl(image.source);
+        if (!enableExternalImages && !isTrustedImageHost(url))
+            throw new Error(`Untrusted external image host: ${url.hostname}.`);
+    }
+    return images;
+}
+function safeImageUrl(value) {
+    try {
+        const url = new URL(value);
+        url.username = '';
+        url.password = '';
+        url.search = '';
+        url.hash = '';
+        return url.toString();
+    }
+    catch {
+        return '[invalid URL]';
+    }
+}
+function imageProxyConfig() {
+    const uri = process.env.MARP_IMAGE_PROXY_URI;
+    const key = process.env.MARP_IMAGE_PROXY_KEY;
+    const salt = process.env.MARP_IMAGE_PROXY_SALT;
+    if (!uri || !key || !salt || !/^(?:[0-9a-f]{2})+$/i.test(key) || !/^(?:[0-9a-f]{2})+$/i.test(salt))
+        throw new Error('Image proxy URI and hex-encoded key/salt must be configured.');
+    let url;
+    try {
+        url = new URL(uri);
+    }
+    catch {
+        throw new Error('Invalid image proxy URI.');
+    }
+    if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.search || url.hash || /%2f|%5c/i.test(url.pathname))
+        throw new Error('Image proxy URI must be an HTTP(S) URL without credentials, query, fragment, or encoded path separators.');
+    return { origin: url.origin, prefix: url.pathname.replace(/\/+$/, ''), key: Buffer.from(key, 'hex'), salt: Buffer.from(salt, 'hex') };
+}
+function collectImages(markdown) {
+    const parser = new MarkdownIt({ html: true });
+    const imageRule = parser.inline.ruler.getRules('').find(rule => rule.name === 'image');
+    if (!imageRule)
+        throw new Error('Markdown image parser unavailable.');
+    let hasMultilineCodeSpan = false;
+    const backtickRule = parser.inline.ruler.getRules('').find(rule => rule.name === 'backtick');
+    if (!backtickRule)
+        throw new Error('Markdown code parser unavailable.');
+    parser.inline.ruler.at('backticks', (state, silent) => {
+        const start = state.pos;
+        const length = state.tokens.length;
+        const matched = backtickRule(state, silent);
+        if (matched && !silent && state.src.slice(start, state.pos).includes('\n') && state.tokens.slice(length).some(token => token.type === 'code_inline'))
+            hasMultilineCodeSpan = true;
+        return matched;
+    });
+    parser.inline.ruler.at('image', (state, silent) => {
+        const start = state.pos;
+        const previousLength = state.tokens.length;
+        const matched = imageRule(state, silent);
+        if (matched && !silent) {
+            const token = state.tokens.slice(previousLength).find(item => item.type === 'image');
+            if (token) {
+                const labelEnd = state.md.helpers.parseLinkLabel(state, start + 1, false);
+                token.meta = { ...token.meta, imageSourceRange: { start, end: state.pos, raw: state.src.slice(start, state.pos), altRaw: state.src.slice(start + 2, labelEnd) } };
+            }
+        }
+        return matched;
+    });
+    const front = /^\uFEFF?---[\t ]*\r?\n((?:[^\n]*\n)*?)(?:---|\.\.\.)[\t ]*(?:\r?\n|$)/.exec(markdown);
+    const body = markdown.slice(front?.[0].length ?? 0);
+    // markdown-it normalizes line endings before producing line maps.
+    const normalized = body.replace(/\r\n?/g, '\n').replace(/\0/g, '\ufffd');
+    const lines = normalized.split('\n');
+    const lineOffsets = [];
+    let offset = 0;
+    for (const line of lines) {
+        lineOffsets.push(offset);
+        offset += line.length + 1;
+    }
+    const parseEnv = {};
+    const tokens = parser.parse(normalized, parseEnv);
+    const occurrences = [];
+    const syntaxParser = new MarkdownIt({ html: true });
+    syntaxParser.inline.ruler.before('image', 'image_locations', (state, silent) => {
+        const start = state.pos;
+        const matched = imageRule(state, silent);
+        if (matched && !silent && state.env.imageRanges)
+            state.env.imageRanges.push({ start, end: state.pos });
+        return matched;
+    });
+    let range = [0, lines.length];
+    let cursor = 0;
+    for (const block of tokens) {
+        if (block.map && block.type !== 'inline') {
+            range = [block.map[0], block.map[1]];
+            cursor = lineOffsets[range[0]];
+        }
+        if (block.type !== 'inline' || !block.children)
+            continue;
+        if (block.map) {
+            range = [block.map[0], block.map[1]];
+            cursor = lineOffsets[range[0]];
+        }
+        const endOfRange = range[1] < lineOffsets.length ? lineOffsets[range[1]] : normalized.length;
+        const visit = (items) => {
+            for (const token of items) {
+                if (token.type === 'image') {
+                    const source = token.attrGet('src') ?? '';
+                    if (!/^https?:\/\//i.test(source))
+                        continue;
+                    const position = token.meta?.imageSourceRange;
+                    if (!position)
+                        throw new Error('Unable to locate Markdown image.');
+                    let start = -1;
+                    const blockStart = lineOffsets[range[0]];
+                    const originalBlock = normalized.slice(blockStart, endOfRange);
+                    if (originalBlock.startsWith(block.content)) {
+                        start = blockStart + position.start;
+                    }
+                    else if (!block.content.includes('\n') && block.content.length > 0 && !hasMultilineCodeSpan) {
+                        const contentStart = normalized.indexOf(block.content, Math.max(blockStart, cursor));
+                        if (contentStart >= 0 && contentStart + block.content.length <= endOfRange)
+                            start = contentStart + position.start;
+                    }
+                    if (start < 0 && !position.raw.includes('\n')) {
+                        if (hasMultilineCodeSpan)
+                            throw new Error('Unable to safely locate Markdown image near a multi-line code span.');
+                        const localLineStart = block.content.lastIndexOf('\n', position.start - 1) + 1;
+                        const localLineEnd = block.content.indexOf('\n', position.start);
+                        const env = { imageRanges: [], references: parseEnv.references };
+                        syntaxParser.parseInline(block.content.slice(localLineStart, localLineEnd < 0 ? block.content.length : localLineEnd), env);
+                        const ordinal = env.imageRanges.findIndex(item => item.start === position.start - localLineStart);
+                        if (ordinal < 0)
+                            throw new Error('Unable to safely locate Markdown image in its source block.');
+                        start = normalized.indexOf(position.raw, cursor);
+                        for (; start >= 0 && start + position.raw.length <= endOfRange; start = normalized.indexOf(position.raw, start + 1)) {
+                            const lineStart = normalized.lastIndexOf('\n', start - 1) + 1;
+                            const lineEnd = normalized.indexOf('\n', start);
+                            const candidateEnv = { imageRanges: [], references: parseEnv.references };
+                            syntaxParser.parseInline(normalized.slice(lineStart, lineEnd < 0 ? normalized.length : lineEnd), candidateEnv);
+                            if (candidateEnv.imageRanges[ordinal]?.start === start - lineStart)
+                                break;
+                        }
+                    }
+                    if (start < 0 || start + position.raw.length > endOfRange)
+                        throw new Error('Unable to safely locate Markdown image in its source block.');
+                    cursor = start + position.raw.length;
+                    occurrences.push({ source, alt: token.content, altRaw: position.altRaw, title: token.attrGet('title'), background: token.content.split(/\s+/).includes('bg'), start, end: cursor });
+                }
+                else if (token.children)
+                    visit(token.children);
+            }
+        };
+        visit(block.children);
+    }
+    return occurrences;
+}
+class ImagePolicyError extends Error {
+}
+async function boundedImageBody(response, budget) {
+    const length = response.headers.get('content-length');
+    if (length && /^\d+$/.test(length) && (Number(length) > imageLimit || budget.used + Number(length) > totalImageLimit)) {
+        await response.body?.cancel();
+        throw new Error('Image size limit exceeded.');
+    }
+    if (!response.body)
+        throw new Error('Image response is empty.');
+    const reader = response.body.getReader();
+    const parts = [];
+    let size = 0;
+    try {
+        for (;;) {
+            const { done, value } = await reader.read();
+            if (done)
+                break;
+            size += value.byteLength;
+            budget.used += value.byteLength;
+            if (size > imageLimit || budget.used > totalImageLimit)
+                throw new Error('Image size limit exceeded.');
+            parts.push(Buffer.from(value));
+        }
+    }
+    catch (error) {
+        await reader.cancel().catch(() => undefined);
+        throw error;
+    }
+    return Buffer.concat(parts, size);
+}
+async function proxyImage(source, proxy, budget) {
+    const encoded = Buffer.from(source).toString('base64url');
+    const chunks = encoded.match(/.{1,16}/g)?.join('/') ?? '';
+    const signingPath = `/rs:fit:0:0/${chunks}.png`;
+    // imgproxy signs only the path after the signature; a configured URL prefix precedes it.
+    const signature = createHmac('sha256', proxy.key).update(proxy.salt).update(signingPath).digest('base64url');
+    const url = `${proxy.origin}${proxy.prefix}/${signature}${signingPath}`;
+    const response = await fetch(url, { redirect: 'manual', signal: AbortSignal.timeout(30_000), headers: { accept: 'image/png', 'accept-encoding': 'identity' } });
+    if (!response.ok) {
+        await response.body?.cancel();
+        throw new Error(`Proxy returned HTTP ${response.status}.`);
+    }
+    if (!/^image\/png(?:\s*;|\s*$)/i.test(response.headers.get('content-type') ?? '')) {
+        await response.body?.cancel();
+        throw new Error('Proxy returned a non-PNG content type.');
+    }
+    const bytes = await boundedImageBody(response, budget);
+    if (!validPng(bytes))
+        throw new Error('Proxy returned invalid PNG data.');
+    return { bytes, mime: 'image/png' };
+}
+function validJpeg(bytes) {
+    if (bytes.length < 4 || bytes[0] !== 0xff || bytes[1] !== 0xd8)
+        return false;
+    let offset = 2;
+    let frame = false;
+    let scan = false;
+    while (offset < bytes.length) {
+        if (bytes[offset++] !== 0xff)
+            return false;
+        while (offset < bytes.length && bytes[offset] === 0xff)
+            offset++;
+        const marker = bytes[offset++];
+        if (marker === 0xd9)
+            return frame && scan && offset === bytes.length;
+        if (marker === undefined || marker === 0 || marker === 0xd8 || marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7) || offset + 2 > bytes.length)
+            return false;
+        const size = bytes.readUInt16BE(offset);
+        if (size < 2 || offset + size > bytes.length)
+            return false;
+        if ([0xc0, 0xc1, 0xc2, 0xc3, 0xc5, 0xc6, 0xc7, 0xc9, 0xca, 0xcb, 0xcd, 0xce, 0xcf].includes(marker)) {
+            if (size < 8 || !bytes.readUInt16BE(offset + 3) || !bytes.readUInt16BE(offset + 5))
+                return false;
+            frame = true;
+        }
+        offset += size;
+        if (marker === 0xda) {
+            scan = true;
+            while (offset < bytes.length) {
+                if (bytes[offset++] !== 0xff)
+                    continue;
+                while (offset < bytes.length && bytes[offset] === 0xff)
+                    offset++;
+                if (bytes[offset] === 0 || (bytes[offset] >= 0xd0 && bytes[offset] <= 0xd7)) {
+                    offset++;
+                    continue;
+                }
+                offset--;
+                break;
+            }
+        }
+    }
+    return false;
+}
+function validGif(bytes) {
+    if (bytes.length < 14 || !/^(?:GIF87a|GIF89a)$/.test(bytes.toString('ascii', 0, 6)) || !bytes.readUInt16LE(6) || !bytes.readUInt16LE(8))
+        return false;
+    let offset = 13 + (bytes[10] & 0x80 ? 3 * (2 ** ((bytes[10] & 7) + 1)) : 0);
+    let image = false;
+    while (offset < bytes.length) {
+        const block = bytes[offset++];
+        if (block === 0x3b)
+            return image && offset === bytes.length;
+        if (block === 0x2c) {
+            if (offset + 9 > bytes.length || !bytes.readUInt16LE(offset + 4) || !bytes.readUInt16LE(offset + 6))
+                return false;
+            const packed = bytes[offset + 8];
+            offset += 9 + (packed & 0x80 ? 3 * (2 ** ((packed & 7) + 1)) : 0);
+            if (offset >= bytes.length || bytes[offset] < 2 || bytes[offset] > 8)
+                return false;
+            offset++;
+            image = true;
+        }
+        else if (block === 0x21) {
+            if (offset >= bytes.length)
+                return false;
+            offset++;
+        }
+        else
+            return false;
+        let terminated = false;
+        while (offset < bytes.length) {
+            const size = bytes[offset++];
+            if (!size) {
+                terminated = true;
+                break;
+            }
+            offset += size;
+            if (offset > bytes.length)
+                return false;
+        }
+        if (!terminated)
+            return false;
+    }
+    return false;
+}
+function validRaster(bytes, mime) {
+    if (mime === 'image/png')
+        return validPng(bytes);
+    if (mime === 'image/jpeg')
+        return validJpeg(bytes);
+    if (mime === 'image/gif')
+        return validGif(bytes);
+    if (mime === 'image/webp') {
+        if (bytes.length < 20 || bytes.toString('ascii', 0, 4) !== 'RIFF' || bytes.readUInt32LE(4) + 8 !== bytes.length || bytes.toString('ascii', 8, 12) !== 'WEBP')
+            return false;
+        let offset = 12;
+        let image = false;
+        while (offset + 8 <= bytes.length) {
+            const type = bytes.toString('ascii', offset, offset + 4);
+            const size = bytes.readUInt32LE(offset + 4);
+            if (['VP8 ', 'VP8L', 'ANMF'].includes(type) && size > 0)
+                image = true;
+            offset += 8 + size + (size % 2);
+            if (offset > bytes.length)
+                return false;
+        }
+        return image && offset === bytes.length;
+    }
+    if (mime === 'image/avif') {
+        if (bytes.length < 24 || bytes.toString('ascii', 4, 8) !== 'ftyp')
+            return false;
+        const size = bytes.readUInt32BE(0);
+        if (size < 16 || size > bytes.length || size % 4 !== 0)
+            return false;
+        let brand = false;
+        for (let offset = 8; offset + 4 <= size; offset += 4) {
+            if (offset !== 12 && ['avif', 'avis'].includes(bytes.toString('ascii', offset, offset + 4)))
+                brand = true;
+        }
+        let offset = size;
+        let meta = false;
+        let data = false;
+        while (offset + 8 <= bytes.length) {
+            const boxSize = bytes.readUInt32BE(offset);
+            const type = bytes.toString('ascii', offset + 4, offset + 8);
+            if (boxSize < 8 || offset + boxSize > bytes.length)
+                return false;
+            if (type === 'meta' && boxSize > 12)
+                meta = true;
+            if (type === 'mdat' && boxSize > 8)
+                data = true;
+            offset += boxSize;
+        }
+        return brand && meta && data && offset === bytes.length;
+    }
+    return false;
+}
+async function directImage(source, budget) {
+    let url = source;
+    const signal = AbortSignal.timeout(30_000);
+    for (let redirects = 0;; redirects++) {
+        if (/\.svg$/i.test(url.pathname))
+            throw new ImagePolicyError('Direct SVG images are not supported.');
+        const response = await fetch(url, { redirect: 'manual', signal, headers: { accept: 'image/png, image/jpeg, image/gif, image/webp, image/avif', 'accept-encoding': 'identity' } });
+        if ([301, 302, 303, 307, 308].includes(response.status)) {
+            const location = response.headers.get('location');
+            await response.body?.cancel();
+            if (!location || redirects >= 5)
+                throw new Error('Image redirect limit exceeded or location missing.');
+            try {
+                url = checkedImageUrl(new URL(location, url).href);
+            }
+            catch {
+                throw new ImagePolicyError('Invalid or credentialed image redirect.');
+            }
+            if (!isTrustedImageHost(url))
+                throw new ImagePolicyError('Image redirect host is not trusted.');
+            continue;
+        }
+        if (!response.ok) {
+            await response.body?.cancel();
+            throw new Error(`Image server returned HTTP ${response.status}.`);
+        }
+        const mime = (response.headers.get('content-type') ?? '').split(';', 1)[0].trim().toLowerCase();
+        if (mime === 'image/svg+xml' || /\.svg$/i.test(url.pathname)) {
+            await response.body?.cancel();
+            throw new ImagePolicyError('Direct SVG images are not supported.');
+        }
+        if (!['image/png', 'image/jpeg', 'image/gif', 'image/webp', 'image/avif'].includes(mime)) {
+            await response.body?.cancel();
+            throw new Error('Unsupported image content type.');
+        }
+        const bytes = await boundedImageBody(response, budget);
+        if (!validRaster(bytes, mime))
+            throw new Error('Invalid image data or content type mismatch.');
+        return { bytes, mime };
+    }
+}
+function validPng(bytes) {
+    if (bytes.length < 57 || !bytes.subarray(0, pngSignature.length).equals(pngSignature))
+        return false;
+    let offset = pngSignature.length;
+    let chunks = 0;
+    let hasData = false;
+    let dataEnded = false;
+    let colorType = -1;
+    let hasPalette = false;
+    while (offset + 12 <= bytes.length) {
+        const size = bytes.readUInt32BE(offset);
+        if (size > bytes.length - offset - 12)
+            return false;
+        const type = bytes.toString('ascii', offset + 4, offset + 8);
+        if (!/^[A-Za-z]{4}$/.test(type) || type[2] !== type[2].toUpperCase())
+            return false;
+        if (chunks === 0) {
+            if (type !== 'IHDR' || size !== 13 || bytes.readUInt32BE(offset + 8) === 0 || bytes.readUInt32BE(offset + 12) === 0)
+                return false;
+            const depth = bytes[offset + 16];
+            colorType = bytes[offset + 17];
+            const depths = { 0: [1, 2, 4, 8, 16], 2: [8, 16], 3: [1, 2, 4, 8], 4: [8, 16], 6: [8, 16] };
+            if (!depths[colorType]?.includes(depth) || bytes[offset + 18] !== 0 || bytes[offset + 19] !== 0 || bytes[offset + 20] > 1)
+                return false;
+        }
+        else if (type === 'IHDR')
+            return false;
+        if (type === 'PLTE') {
+            if (hasPalette || hasData || size === 0 || size > 768 || size % 3 !== 0 || colorType === 0 || colorType === 4)
+                return false;
+            hasPalette = true;
+        }
+        else if (type === 'IDAT') {
+            if (dataEnded || (colorType === 3 && !hasPalette))
+                return false;
+            hasData = true;
+        }
+        else if (hasData)
+            dataEnded = true;
+        offset += size + 12;
+        chunks++;
+        if (type === 'IEND')
+            return size === 0 && hasData && offset === bytes.length;
+        if (type[0] === type[0].toUpperCase() && !['IHDR', 'PLTE', 'IDAT'].includes(type))
+            return false;
+    }
+    return false;
+}
+async function processImages(markdown, images) {
+    const front = /^\uFEFF?---[\t ]*\r?\n((?:[^\n]*\n)*?)(?:---|\.\.\.)[\t ]*(?:\r?\n|$)/.exec(markdown);
+    const prefix = front?.[0] ?? '';
+    const body = markdown.slice(prefix.length).replace(/\r\n?/g, '\n').replace(/\0/g, '\ufffd');
+    const warnings = [];
+    const replacements = [];
+    const budget = { used: 0 };
+    for (const image of images) {
+        const sourceUrl = checkedImageUrl(image.source);
+        const trusted = isTrustedImageHost(sourceUrl);
+        try {
+            if (budget.used >= totalImageLimit)
+                throw new Error('Total image size limit exceeded.');
+            const { bytes, mime } = trusted ? await directImage(sourceUrl, budget) : await proxyImage(image.source, imageProxy, budget);
+            const title = image.title === null ? '' : ` "${image.title.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/\n/g, '&#10;')}"`;
+            replacements.push({ start: image.start, end: image.end, text: `![${image.altRaw}](data:${mime};base64,${bytes.toString('base64')}${title})` });
+        }
+        catch (error) {
+            if (error instanceof ImagePolicyError)
+                throw error;
+            // Network exceptions can contain URLs or credentials; never expose their messages.
+            const reason = error instanceof Error && /^(?:Proxy returned|Image server returned|Image size limit|Total image size limit|Image response is empty|Unsupported image content type|Invalid image data|Image redirect limit)/.test(error.message) ? error.message : 'image request failed';
+            warnings.push(`Image omitted (${safeImageUrl(image.source)}): ${reason}`);
+            replacements.push({ start: image.start, end: image.end, text: image.background ? '' : image.alt.replace(/[\\`*_{}\[\]()#+.!|<>~-]/g, '\\$&') });
+        }
+    }
+    let rendered = body;
+    for (const replacement of replacements.reverse())
+        rendered = rendered.slice(0, replacement.start) + replacement.text + rendered.slice(replacement.end);
+    return { markdown: prefix + rendered, warnings };
+}
+async function renderMarkdown(markdown, theme, directory, images) {
+    let validationMarkdown = markdown;
+    if (images.length) {
+        const front = /^\uFEFF?---[\t ]*\r?\n((?:[^\n]*\n)*?)(?:---|\.\.\.)[\t ]*(?:\r?\n|$)/.exec(markdown);
+        const prefix = front?.[0] ?? '';
+        let body = markdown.slice(prefix.length).replace(/\r\n?/g, '\n').replace(/\0/g, '\ufffd');
+        for (const image of [...images].reverse())
+            body = body.slice(0, image.start) + body.slice(image.end);
+        validationMarkdown = prefix + body;
+    }
+    validateInputMarkdown(validationMarkdown);
+    const processed = await processImages(markdown, images);
+    validateInputMarkdown(processed.markdown);
+    const prepared = prepareMarkdown(processed.markdown);
     const renderDirectory = path.join(directory, 'render');
     await mkdir(renderDirectory);
     const inputPath = path.join(renderDirectory, 'input.md');
@@ -95,7 +653,7 @@ async function renderMarkdown(markdown, theme, directory) {
     if (theme === 'gaia')
         html = html.replace('@import "https://fonts.bunny.net/css?family=Lato:400,900|Roboto+Mono:400,700&display=swap";', '');
     validateMarpHtml(html);
-    return html;
+    return { html, warnings: processed.warnings };
 }
 function publicPath(workDir, filename) {
     if (parsedBaseUri instanceof URL) {
@@ -110,6 +668,7 @@ function pathsResult(workDir, filename) {
     return { workDir, htmlPath: publicPath(workDir, filename), markdownPath: publicPath(workDir, markdownFilename(filename)) };
 }
 async function createSlide(markdown, filename, theme) {
+    const images = preflightImages(markdown);
     const name = outputFilename(filename);
     await mkdir(outputDirectory, { recursive: true });
     const directory = await realpath(outputDirectory);
@@ -118,10 +677,12 @@ async function createSlide(markdown, filename, theme) {
     const temp = path.join(directory, `.${workDir}.${randomBytes(8).toString('hex')}.tmp`);
     await mkdir(temp, { recursive: false });
     let created = false;
+    let warnings = [];
     const published = [];
     try {
-        const html = await renderMarkdown(markdown, theme, temp);
-        await writeFile(path.join(temp, name), html, { encoding: 'utf8', flag: 'wx' });
+        const rendered = await renderMarkdown(markdown, theme, temp, images);
+        warnings = rendered.warnings;
+        await writeFile(path.join(temp, name), rendered.html, { encoding: 'utf8', flag: 'wx' });
         await writeFile(path.join(temp, markdownFilename(name)), markdown, { encoding: 'utf8', flag: 'wx' });
         const metadata = { version: metadataVersion, filename: name, theme };
         await writeFile(path.join(temp, metadataName), JSON.stringify(metadata), { encoding: 'utf8', flag: 'wx' });
@@ -159,7 +720,7 @@ async function createSlide(markdown, filename, theme) {
     finally {
         await rm(temp, { recursive: true, force: true });
     }
-    return pathsResult(workDir, name);
+    return { ...pathsResult(workDir, name), warnings };
 }
 async function regularFile(folder, filename) {
     try {
@@ -230,6 +791,7 @@ async function locateExisting(workDir) {
     return { folder, filename: pairs[0], theme: undefined };
 }
 async function reviseSlide(workDir, markdown, requestedFilename, requestedTheme) {
+    const images = preflightImages(markdown);
     const name = outputFilename(requestedFilename);
     const existing = await locateExisting(workDir);
     const theme = requestedTheme ?? existing.theme ?? defaultTheme;
@@ -238,9 +800,11 @@ async function reviseSlide(workDir, markdown, requestedFilename, requestedTheme)
     const temp = path.join(existing.folder, `.revise-${randomBytes(12).toString('hex')}.tmp`);
     await mkdir(temp, { recursive: false });
     let preserveTemp = false;
+    let warnings = [];
     try {
-        const html = await renderMarkdown(markdown, theme, temp);
-        await writeFile(path.join(temp, name), html, { encoding: 'utf8', flag: 'wx' });
+        const rendered = await renderMarkdown(markdown, theme, temp, images);
+        warnings = rendered.warnings;
+        await writeFile(path.join(temp, name), rendered.html, { encoding: 'utf8', flag: 'wx' });
         await writeFile(path.join(temp, newMarkdown), markdown, { encoding: 'utf8', flag: 'wx' });
         const metadata = { version: metadataVersion, filename: name, theme };
         await writeFile(path.join(temp, metadataName), JSON.stringify(metadata), { encoding: 'utf8', flag: 'wx' });
@@ -306,7 +870,7 @@ async function reviseSlide(workDir, markdown, requestedFilename, requestedTheme)
         if (!preserveTemp)
             await rm(temp, { recursive: true, force: true });
     }
-    return pathsResult(workDir, name);
+    return { ...pathsResult(workDir, name), warnings };
 }
 function toolError(error) {
     const errorMessage = error instanceof Error ? error.message : String(error);
@@ -329,7 +893,7 @@ server.registerTool('create_marp_slide', {
 }, async ({ markdown, filename, theme }) => {
     try {
         const result = await serialize(() => createSlide(markdown, filename, theme ?? defaultTheme));
-        return { content: [{ type: 'text', text: `${JSON.stringify(result, null, 2)}\nユーザーへの最終応答に workDir、htmlPath、markdownPath を必ず記載してください。markdownPath の内容を読み、必要な修正後は revise_marp_slide に Markdown 全文を渡してください。` }] };
+        return { structuredContent: result, content: [{ type: 'text', text: `${JSON.stringify(result, null, 2)}\nユーザーへの最終応答に workDir、htmlPath、markdownPath を必ず記載し、warnings があれば画像の省略と理由を説明してください。markdownPath の内容を読み、必要な修正後は revise_marp_slide に Markdown 全文を渡してください。` }] };
     }
     catch (error) {
         return toolError(error);
@@ -344,13 +908,26 @@ server.registerTool('revise_marp_slide', {
 }, async ({ workDir, markdown, filename, theme }) => {
     try {
         const result = await serialize(() => reviseSlide(workDir, markdown, filename, theme));
-        return { content: [{ type: 'text', text: `${JSON.stringify(result, null, 2)}\nユーザーへの最終応答に workDir、htmlPath、markdownPath を必ず記載してください。markdownPath の内容を読み、必要な修正後は revise_marp_slide に Markdown 全文を渡してください。` }] };
+        return { structuredContent: result, content: [{ type: 'text', text: `${JSON.stringify(result, null, 2)}\nユーザーへの最終応答に workDir、htmlPath、markdownPath を必ず記載し、warnings があれば画像の省略と理由を説明してください。markdownPath の内容を読み、必要な修正後は revise_marp_slide に Markdown 全文を渡してください。` }] };
     }
     catch (error) {
         return toolError(error);
     }
 });
 try {
+    if (enableExternalImages) {
+        imageProxy = imageProxyConfig();
+        let response;
+        try {
+            response = await fetch(`${imageProxy.origin}${imageProxy.prefix}/health`, { redirect: 'manual', signal: AbortSignal.timeout(30_000) });
+        }
+        catch {
+            throw new Error('Image proxy health check failed.');
+        }
+        await response.body?.cancel();
+        if (!response.ok)
+            throw new Error(`Image proxy health check returned HTTP ${response.status}.`);
+    }
     await server.connect(new StdioServerTransport());
 }
 catch (error) {
