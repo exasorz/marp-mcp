@@ -45,7 +45,7 @@ h1 { color: #0067b8; }
 
 Specify `corporate` as the tool's `theme`, or set `MARP_DEFAULT_THEME` to `corporate`. The server loads files at startup; restart it after changes. Each `.css` file must be a regular file of at most 1 MiB, with exactly one unique `@theme` name (letters, digits, underscores and hyphens, starting with a letter). Built-in names cannot be reused. Invalid directories, duplicate names, invalid CSS, and unregistered defaults prevent startup. Removed themes must be registered again to revise slides that use them, or an explicit replacement theme must be selected.
 
-Theme CSS and final HTML are checked under the existing offline policy: external resources, imports, scripts, and unsupported CSS constructs are rejected. Use trusted, locally managed theme files; this validation is not a sandbox.
+Theme CSS and final HTML are checked under the existing offline policy: external resources, imports other than Marp Core's built-in `@import 'default'`, scripts, and unsupported CSS constructs are rejected. Use trusted, locally managed theme files; this validation is not a sandbox.
 
 ## Tools
 
@@ -136,7 +136,7 @@ h1 { color: #0067b8; }
 
 ツールの `theme` または `MARP_DEFAULT_THEME` に `corporate` を指定できます。起動時に読み込むため、追加・変更後はサーバーを再起動してください。各 `.css` は 1 MiB 以下の通常ファイルで、重複しない `@theme` 名を1つ記載します。名前は英字で始まり、英数字、`_`、`-` を使用できます。組み込み名との重複、不正な CSS やフォルダ、未登録のデフォルトテーマは起動エラーになります。登録を削除したテーマのスライドを修正するには、再登録するか別のテーマを明示します。
 
-テーマ CSS と生成後の HTML は既存のオフライン検証に従い、外部リソース、インポート、スクリプト、未対応の CSS 構文は拒否します。検証はサンドボックスではないため、信頼できるローカルのテーマを使用してください。
+テーマ CSS と生成後の HTML は既存のオフライン検証に従い、外部リソース、Marp Core 組み込みの `@import 'default'` 以外のインポート、スクリプト、未対応の CSS 構文は拒否します。検証はサンドボックスではないため、信頼できるローカルのテーマを使用してください。
 
 ## ツール
 

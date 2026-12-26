@@ -14,7 +14,7 @@ test('custom themes can be registered from an environment-selected directory', a
   const output = path.join(root, 'output');
   const themes = path.join(root, 'themes');
   await mkdir(themes);
-  await writeFile(path.join(themes, 'corporate.css'), '/* @theme corporate */\nsection { background: #f5f7fa; color: #123456; }\nh1 { color: #0067b8; }');
+  await writeFile(path.join(themes, 'corporate.css'), '/* @theme corporate */\n@import "default";\nsection { background: #f5f7fa; color: #123456; }\nh1 { color: #0067b8; }');
   t.after(() => rm(root, { recursive: true, force: true }));
   const client = new Client({ name: 'test', version: '1.0' });
   const transport = new StdioClientTransport({ command: process.execPath, args: [serverPath], env: { ...getDefaultEnvironment(), MARP_OUTPUT_DIR: output, MARP_THEME_DIR: themes, MARP_DEFAULT_THEME: 'corporate' }, stderr: 'pipe' });
@@ -27,6 +27,7 @@ test('custom themes can be registered from an environment-selected directory', a
   assert.match(html, /Corporate/);
   assert.match(html, /#123456/i);
   assert.match(html, /corporate/i);
+  assert.match(html, /font-family/);
   const revised = await client.callTool({ name: 'revise_marp_slide', arguments: { workDir: data.workDir, filename: 'custom', markdown: '# Revised' } });
   assert.notEqual(revised.isError, true, revised.content[0].text);
   assert.match(await readFile(path.join(output, path.basename(data.workDir), 'custom.html'), 'utf8'), /#123456/i);
@@ -41,6 +42,7 @@ test('invalid custom theme configuration fails at startup', async (t) => {
   for (const [css, error] of [
     ['/* @theme gaia */\nsection { color: red; }', /already registered/],
     ['/* @theme unsafe */\nsection { background: url(https://example.test/a); }', /external CSS resource/],
+    ['/* @theme unsafe */\n@import "https://example.test/theme.css";', /unsupported CSS at-rule/],
     ['section { color: red; }', /@theme/],
   ]) {
     await writeFile(themeFile, css);

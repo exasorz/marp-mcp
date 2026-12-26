@@ -6,11 +6,15 @@ const data = 'data:image/png;base64,iVBORw0KGgo=';
 
 describe('custom theme validation', () => {
   it('accepts named offline CSS themes', () => assert.equal(validateThemeCss('/* @theme corporate */\nsection { color: red; }'), 'corporate'));
+  it('accepts the built-in default theme import', () => assert.equal(validateThemeCss("/* @theme corporate */\n@import 'default';\nsection { color: red; }"), 'corporate'));
   for (const css of [
     'section { color: red; }',
     '/* @theme one */\n/* @theme two */\nsection { color: red; }',
     '/* @theme bad */\nsection { background: url(https://example.test/a.png); }',
     '/* @theme bad */\n@import "https://example.test/theme.css";',
+    '/* @theme bad */\n@import "default" screen;',
+    '/* @theme bad */\n@media print { @import "default"; }',
+    '/* @theme bad */\n@import "other";',
   ]) it(`rejects unsafe or unnamed theme CSS: ${css.slice(0, 35)}`, () => assert.throws(() => validateThemeCss(css)));
 });
 describe('Markdown validation', () => {
@@ -69,10 +73,14 @@ describe('rendered HTML validation', () => {
   });
 });
 import { spawnSync } from 'node:child_process';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
 import { validateMarpHtml } from '../dist/validate.js';
 
-function renderMarp(markdown, theme = 'default', template = 'bare') {
-  const result = spawnSync(process.execPath, ['node_modules/@marp-team/marp-cli/marp-cli.js', '--no-config-file', '--html', '--template', template, '--theme', theme, '--stdin'], {
+function renderMarp(markdown, theme = 'default', template = 'bare', themeFiles = []) {
+  const themeArgs = themeFiles.flatMap(file => ['--theme-set', file]);
+  const result = spawnSync(process.execPath, ['node_modules/@marp-team/marp-cli/marp-cli.js', '--no-config-file', ...themeArgs, '--html', '--template', template, '--theme', theme, '--stdin'], {
     input: `---\nmarp: true\n---\n${markdown}`,
     encoding: 'utf8', maxBuffer: 20_000_000,
   });
@@ -92,6 +100,16 @@ describe('real standalone Marp output', () => {
     assert.throws(() => validateMarpHtml(html.replace('</body>', '<script>alert(1)</script></body>')));
     const script = html.match(/<script>!function\(\)[\s\S]*?<\/script>/)[0];
     assert.throws(() => validateMarpHtml(html.replace(script, script + script)));
+  });
+  it('accepts Marp CSS generated from custom themes', () => {
+    const directory = mkdtempSync(path.join(tmpdir(), 'marp-custom-theme-'));
+    const themeFile = path.join(directory, 'modern-red.css');
+    try {
+      writeFileSync(themeFile, '/* @theme modern-red */\n@import "default";\nsection { color: #d7230f; }');
+      validateMarpHtml(renderMarp('# Custom', 'modern-red', 'bare', [themeFile]));
+    } finally {
+      rmSync(directory, { recursive: true, force: true });
+    }
   });
   it('checks styles instead of trusting generated style elements', () => {
     for (const css of ['@import "https://example.test/x.css";', 'p {background:u\\72l(https://example.test/x)}', 'p {background:image-set("https://example.test/x" 1x)}', 'p {background:attr(data-url url)}']) {

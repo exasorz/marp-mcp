@@ -99,7 +99,7 @@ function checkCssValue(value: string, marp = false, property = '', allowDataImag
   });
 }
 
-function validateCss(css: string, inline = false, marp = false, allowDataImages = true): void {
+function validateCss(css: string, inline = false, marp = false, allowDataImages = true, allowDefaultImport = false): void {
   try {
     const root = postcss.parse(inline ? `x{${css}}` : css);
     if (inline && (root.nodes.length !== 1 || root.first?.type !== 'rule' || root.first.selector !== 'x' || root.first.nodes?.some(node => node.type === 'rule' || node.type === 'atrule'))) {
@@ -108,11 +108,15 @@ function validateCss(css: string, inline = false, marp = false, allowDataImages 
     root.walk(node => {
       if (node.type === 'atrule') {
         const name = node.name.toLowerCase();
-        if (!marp || inline || !['charset', 'media', 'supports', 'page', 'keyframes', '-webkit-keyframes'].includes(name) || (name !== 'charset' && !node.nodes) || (name === 'charset' && node.nodes) || /\\|\/\*/.test(node.params)) reject('unsupported CSS at-rule', `Rejected @${name} ${node.params.slice(0, 160)}.`);
+        const importsBuiltinDefault = allowDefaultImport && !inline && name === 'import' && node.parent?.type === 'root' && !node.nodes && /^(?:"default"|'default')$/.test(node.params.trim());
+        if (!importsBuiltinDefault && (!marp || inline || !['charset', 'media', 'supports', 'page', 'keyframes', '-webkit-keyframes'].includes(name) || (name !== 'charset' && !node.nodes) || (name === 'charset' && node.nodes) || /\\|\/\*/.test(node.params))) reject('unsupported CSS at-rule', `Rejected @${name} ${node.params.slice(0, 160)}.`);
         if (name === 'charset' && node.params !== '"UTF-8"') reject('unsupported CSS encoding');
         if (name !== 'charset') checkCssValue(node.params, true);
       }
-      if (node.type === 'rule' && /\\|\/\*/.test(node.selector)) reject('ambiguous CSS selector');
+      if (node.type === 'rule') {
+        const selector = marp ? node.selector.replace(/\[\\20 root\]/g, '') : node.selector;
+        if (/\\|\/\*/.test(selector)) reject('ambiguous CSS selector');
+      }
     });
     root.walkDecls(decl => {
       try {
@@ -129,7 +133,7 @@ function validateCss(css: string, inline = false, marp = false, allowDataImages 
 }
 
 export function validateThemeCss(css: string): string {
-  validateCss(css, false, true);
+  validateCss(css, false, true, true, true);
   const names: string[] = [];
   postcss.parse(css).walkComments(comment => {
     comment.text.replace(/^[*!\s]*@theme\s+(.+)$/gim, (_match, name: string) => {
